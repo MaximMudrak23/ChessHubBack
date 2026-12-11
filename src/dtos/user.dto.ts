@@ -1,4 +1,5 @@
 import { normalizeMenuBackground } from '../utils/appearance';
+import { DEFAULT_PIECE_DISPLAY_MODE } from '../utils/gameplay';
 
 export function getPublicUserDTO(user: any) {
     return {
@@ -55,5 +56,6 @@ export function getSelfUserDTO(user: any) {
         boardTheme: user.boardTheme ?? 'water',
         pieceSet: user.pieceSet ?? 'default',
         menuBackground: normalizeMenuBackground(user.menuBackground),
+        pieceDisplayMode: user.pieceDisplayMode ?? DEFAULT_PIECE_DISPLAY_MODE,
     };
 }

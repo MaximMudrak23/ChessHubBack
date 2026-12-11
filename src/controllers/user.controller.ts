@@ -2,6 +2,30 @@ import { Response } from 'express';
 import { AuthRequest } from '../middleware/auth.middleware';
 import { userService } from '../services/user.service';
 import { isAppearanceId } from '../utils/appearance';
+import { isPieceDisplayMode } from '../utils/gameplay';
+
+export async function updateGameplay(req: AuthRequest, res: Response) {
+    try {
+        const existingUserID = req.userId;
+        if (!existingUserID) return res.status(401).json({ message: 'Unauthorized' });
+
+        const { pieceDisplayMode } = req.body ?? {};
+        if (!isPieceDisplayMode(pieceDisplayMode)) {
+            return res.status(400).json({ message: 'pieceDisplayMode must be missing-pieces or net-difference' });
+        }
+
+        const user = await userService.updateGameplay(existingUserID, pieceDisplayMode);
+        return res.status(200).json({ user });
+    } catch (error: any) {
+        console.log('UPDATE GAMEPLAY ERROR:', error);
+
+        if (error.message === 'USER NOT FOUND') {
+            return res.status(404).json({ message: 'User not found' });
+        }
+
+        return res.status(500).json({ message: 'Server error' });
+    }
+}
 
 export async function updateAppearance(req: AuthRequest, res: Response) {
     try {

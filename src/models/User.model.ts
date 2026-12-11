@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import { isAppearanceId, normalizeMenuBackground } from '../utils/appearance';
+import { DEFAULT_PIECE_DISPLAY_MODE, PIECE_DISPLAY_MODES } from '../utils/gameplay';
 
 const userIconSchema = new mongoose.Schema({
     title: String,
@@ -137,6 +138,13 @@ const userSchema = new mongoose.Schema({
         validate: isAppearanceId,
         set: normalizeMenuBackground,
         default: 'default',
+    },
+
+    pieceDisplayMode: {
+        type: String,
+        enum: PIECE_DISPLAY_MODES,
+        required: true,
+        default: DEFAULT_PIECE_DISPLAY_MODE,
     },
 }, {
     timestamps: true,
