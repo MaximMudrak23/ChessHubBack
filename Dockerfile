@@ -1,5 +1,5 @@
 # ---- Stage 1: assembly ----
-FROM node:20-slim AS builder
+FROM node:24-slim AS builder
 
 WORKDIR /app
 
@@ -10,7 +10,7 @@ COPY . .
 RUN npm run build
 
 # ---- Stage 2: production ----
-FROM node:20-slim
+FROM node:24-slim
 
 WORKDIR /app
 
