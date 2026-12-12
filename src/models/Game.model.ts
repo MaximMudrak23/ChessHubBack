@@ -67,6 +67,11 @@ const lastMoveSchema = new mongoose.Schema({
 }, { _id: false });
 
 const gameSchema = new mongoose.Schema({
+    // Internal scheduler state is excluded from API reads and socket payloads.
+    botLeaseToken: { type: String, select: false },
+    botLeaseUntil: { type: Date, select: false },
+    botRetryAt: { type: Date, select: false },
+    botAttempts: { type: Number, select: false },
     white: {
         type: gamePlayerSchema,
         required: true,
@@ -138,6 +143,8 @@ const gameSchema = new mongoose.Schema({
     timestamps: true,
     optimisticConcurrency: true,
 });
+
+gameSchema.index({ status: 1, botRetryAt: 1, updatedAt: 1 });
 
 gameSchema.index({ 'white.playerId': 1, 'white.playerType': 1, status: 1 });
 gameSchema.index({ 'black.playerId': 1, 'black.playerType': 1, status: 1 });

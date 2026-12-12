@@ -1,16 +1,13 @@
+import { matchmakingService } from './matchmaking.service';
 import { UserModel } from "../models/User.model";
 import { GameModel } from "../models/Game.model";
 import { BotModel } from "../models/Bot.model";
 import { MatchTicketModel } from "../models/MatchTicket.model";
-import { botService } from "./bot.service";
-import { initialPieces } from "../chess/initialPieces";
-import { getRandomSides } from "../utils/getRandomSides";
-import { getPlayerFromTicket } from "../utils/getPlayerFromTicket";
 import { getSelfUserDTO } from "../dtos/user.dto";
 import { applyMoveToGameState } from "../chess/applyMoveToGameState";
 import type { Square, PromotionPiece, Side } from "../chess/types/chess.types";
 import { normalizePieces } from "../chess/lib/normalizePieces";
-import { getIO, getPlayerRoom, getMatchmakingRoom, getUserRoom } from "../socket/socket";
+import { getIO, getUserRoom } from "../socket/socket";
 import { getGameStatus } from "../chess/lib/applyMove/getGameStatus";
 import { gameFinalizerService } from "./gameFinalizer.service";
 import { Types } from 'mongoose';
@@ -93,61 +90,18 @@ class GameService {
             return { status: 'searching' as const, eloRange };
         }
 
-        const firstPlayer = await getPlayerFromTicket(ticket);
-        const secondPlayer = await getPlayerFromTicket(opponentTicket);
-
-        if (!firstPlayer || !secondPlayer) {
-            await MatchTicketModel.deleteMany({
-                _id: { $in: [ticket._id, opponentTicket._id] },
-            });
-            return { status: 'searching' as const, eloRange };
-        }
-
-        const { firstSide, secondSide } = getRandomSides();
-
-        const newGame = await GameModel.create({
-            white: firstSide === 'white' ? firstPlayer : secondPlayer,
-            black: secondSide === 'black' ? secondPlayer : firstPlayer,
-            currentTurn: 'white',
-            moves: [],
-            pieces: initialPieces,
-            lastMove: null,
-            halfmoveClock: 0,
-            fullmoveNumber: 1,
-            positionHistory: [],
+        const game = await matchmakingService.match(ticket._id, opponentTicket._id);
+        if (game) return { status: 'matched' as const, game };
+        const concurrentGame = await GameModel.findOne({
             status: 'active',
+            $or: [
+                { 'white.playerType': 'user', 'white.playerId': existingUser._id },
+                { 'black.playerType': 'user', 'black.playerId': existingUser._id },
+            ],
         });
-
-        await MatchTicketModel.deleteMany({
-            _id: { $in: [ticket._id, opponentTicket._id] },
-        });
-
-        getIO()
-            .to(getPlayerRoom(String(newGame.white.playerId)))
-            .emit('player:active-game:update', newGame._id.toString());
-
-        getIO()
-            .to(getPlayerRoom(String(newGame.black.playerId)))
-            .emit('player:active-game:update', newGame._id.toString());
-
-        if (newGame.white.playerType === 'user') {
-            getIO()
-                .to(getMatchmakingRoom(String(newGame.white.playerId)))
-                .emit('match:found', newGame._id.toString());
-        }
-
-        if (newGame.black.playerType === 'user') {
-            getIO()
-                .to(getMatchmakingRoom(String(newGame.black.playerId)))
-                .emit('match:found', newGame._id.toString());
-        }
-
-        if (firstPlayer.playerType === 'bot') await BotModel.findByIdAndUpdate(firstPlayer.playerId, { status: 'playing' });
-        if (secondPlayer.playerType === 'bot') await BotModel.findByIdAndUpdate(secondPlayer.playerId, { status: 'playing' });
-
-        this.tryRunBotTurn(newGame._id.toString());
-
-        return { status: 'matched' as const, game: newGame };
+        return concurrentGame
+            ? { status: 'in_game' as const, game: concurrentGame }
+            : { status: 'searching' as const, eloRange };
     }
 
     async cancelSearch(userID: string) {
@@ -296,22 +250,6 @@ class GameService {
             ],
         });
 
-        if (activeGame) {
-            const gameStatus = getGameStatus({
-                pieces: normalizePieces(activeGame.pieces),
-                currentTurn: activeGame.currentTurn as Side,
-                halfmoveClock: activeGame.halfmoveClock,
-                positionHistory: activeGame.positionHistory,
-            });
-
-            if (gameStatus !== 'playing') {
-                await this.finishGame(userID, activeGame._id.toString(), gameStatus);
-                return null;
-            }
-
-            await this.tryRunBotTurn(activeGame._id.toString());
-        }
-
         return activeGame;
     }
 
@@ -375,10 +313,6 @@ class GameService {
             moveMeta: result.moveMeta,
         });
 
-        if (result.gameStatus === 'playing') {
-            this.tryRunBotTurn(existingGame._id.toString());
-        }
-
         return {
             game: {
                 ...existingGame.toObject(),
@@ -386,26 +320,6 @@ class GameService {
             },
             gameStatus: result.gameStatus,
         };
-    }
-
-    async tryRunBotTurn(gameId: string) {
-        const existingGame = await GameModel.findById(gameId);
-        if (!existingGame) return null;
-        if (existingGame.status !== 'active') return null;
-
-        const activePlayer = existingGame.currentTurn === 'white'
-            ? existingGame.white
-            : existingGame.black;
-
-        if (activePlayer.playerType !== 'bot') return null;
-
-        setTimeout(() => {
-            botService.makeBotMove(gameId).catch(error => {
-                console.log('TRY RUN BOT TURN ERROR:', error);
-            });
-        }, 500);
-
-        return true;
     }
 
     async findGameForBot(botID: string) {
@@ -435,66 +349,7 @@ class GameService {
 
         if (!opponentTicket) return null;
 
-        const firstPlayer = await getPlayerFromTicket(ticket);
-        const secondPlayer = await getPlayerFromTicket(opponentTicket);
-
-        if (!firstPlayer || !secondPlayer) {
-            await MatchTicketModel.deleteMany({
-                _id: { $in: [ticket._id, opponentTicket._id] },
-            });
-            return null;
-        }
-
-        const { firstSide, secondSide } = getRandomSides();
-
-        const newGame = await GameModel.create({
-            white: firstSide === 'white' ? firstPlayer : secondPlayer,
-            black: secondSide === 'black' ? secondPlayer : firstPlayer,
-            currentTurn: 'white',
-            moves: [],
-            pieces: initialPieces,
-            lastMove: null,
-            halfmoveClock: 0,
-            fullmoveNumber: 1,
-            positionHistory: [],
-            status: 'active',
-        });
-
-        await MatchTicketModel.deleteMany({
-            _id: { $in: [ticket._id, opponentTicket._id] },
-        });
-
-        getIO()
-            .to(getPlayerRoom(String(newGame.white.playerId)))
-            .emit('player:active-game:update', newGame._id.toString());
-
-        getIO()
-            .to(getPlayerRoom(String(newGame.black.playerId)))
-            .emit('player:active-game:update', newGame._id.toString());
-
-        if (newGame.white.playerType === 'user') {
-            getIO()
-                .to(getMatchmakingRoom(String(newGame.white.playerId)))
-                .emit('match:found', newGame._id.toString());
-        }
-
-        if (newGame.black.playerType === 'user') {
-            getIO()
-                .to(getMatchmakingRoom(String(newGame.black.playerId)))
-                .emit('match:found', newGame._id.toString());
-        }
-
-        if (firstPlayer.playerType === 'bot') {
-            await BotModel.findByIdAndUpdate(firstPlayer.playerId, { status: 'playing' });
-        }
-
-        if (secondPlayer.playerType === 'bot') {
-            await BotModel.findByIdAndUpdate(secondPlayer.playerId, { status: 'playing' });
-        }
-
-        this.tryRunBotTurn(newGame._id.toString());
-
-        return newGame;
+        return matchmakingService.match(ticket._id, opponentTicket._id);
     }
 
     async getSearchStatus(userID: string) {

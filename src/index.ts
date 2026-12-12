@@ -11,6 +11,7 @@ import adminRoutes from './routes/admin.routes';
 import gameRoutes from './routes/game.routes';
 
 import { connectDB } from './config/db';
+import { botWorkerService } from './services/botWorker.service';
 import { botQueueService } from './services/botQueue.service';
 import { initSocket } from './socket/socket';
 
@@ -43,15 +44,11 @@ async function start() {
         initSocket(server);
 
         const PORT = process.env.PORT || 3000;
-        server.listen(PORT, async () => {
+        server.listen(PORT, () => {
             console.log(`SERVER STARTED ON PORT ${PORT}`);
 
-            try {
-                await botQueueService.startIdleBotsSearch();
-                console.log('IDLE BOTS SEARCH STARTED');
-            } catch (botError) {
-                console.log('FAILED TO START BOTS SEARCH:', botError);
-            }
+            botWorkerService.start();
+            botQueueService.start();
         });
 
     } catch (error) {

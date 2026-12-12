@@ -87,7 +87,7 @@ After code changes, rebuild the image and start a new container. Actual deployme
 
 ## Checks
 
-`docker build` validates that the image builds; **it does not test gameplay**. `npm test` is currently a placeholder. Check authentication, matchmaking, bot moves and game completion manually against the development database.
+`docker build` validates that the image builds; **it does not test gameplay**. `npm test` runs the automated regression tests. Check authentication, matchmaking, bot moves and game completion manually against the development database.
 
 ## Host on your Wi-Fi
 
@@ -115,3 +115,19 @@ ipconfig
 ```bash
 ipconfig getifaddr en0
 ```
+
+### Bot execution and recovery
+
+Bot turns run on the backend, independently of HTTP reads and Socket.IO spectators. A worker checks due games every second, with at most four concurrent engine calls per server. MongoDB leases prevent two workers from committing the same turn. An interrupted lease expires after 30 seconds; a new server then resumes from the saved position.
+
+Engine calls have a 10-second timeout. Failed or illegal moves retry after 2, 4, 8, 16, 32 and then 60 seconds, without changing the position or awarding a loss. Retry state survives restarts. Matchmaking and game finalization require MongoDB transactions (a replica set or Atlas); standalone MongoDB is not supported. Queue recovery runs every five seconds.
+
+Recovery and error events are JSON lines in container stdout/stderr (`docker logs chesshub-backend`): `bot_game_resume`, `bot_move_retry`, `bot_move_recovered`, `bot_worker_retry`, `bot_queue_retry`. Regular moves are not logged. Container removal can remove its logs; configure retention through hosting if needed.
+
+The optional MongoDB integration tests run with `TEST_MONGO_URI` set to a test-capable replica-set connection. They use a unique `chesshub_test_*` database, ignoring the database named in the URI, and drop only that temporary database afterwards:
+
+```bash
+node --import tsx --test tests/botRecovery.test.ts
+```
+
+Without `TEST_MONGO_URI`, this integration suite is skipped by `npm test`. The standard suite includes HTTP/Socket.IO regression tests and UCI timeout, exit and fragmented-output tests.

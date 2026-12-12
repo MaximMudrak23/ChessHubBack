@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
@@ -248,7 +249,14 @@ test('finding a match notifies spectators publicly and only each player personal
     await viewer.emit('game:join', getMatchmakingRoom(ids.owner));
     const ticket = { _id: 'first-ticket', ownerId: ids.owner, ownerType: 'user', searchStartedAt: new Date() };
     const otherTicket = { ...ticket, _id: 'second-ticket', ownerId: ids.opponent };
-    t.mock.method(UserModel, 'findById', async (id: string) => ({ _id: id, elo: 1000 }));
+    t.mock.method(UserModel, 'findById', (id: string) => {
+        const user = { _id: id, elo: 1000 };
+        return { then: (resolve: any) => resolve(user), session: async () => user };
+    });
+    t.mock.method(mongoose.connection, 'transaction', async (fn: any) => fn({}));
+    t.mock.method(UserModel, 'updateOne', async () => ({ matchedCount: 1 }));
+    t.mock.method(GameModel, 'exists', () => ({ session: async () => null }));
+    t.mock.method(MatchTicketModel, 'find', () => ({ sort: () => ({ session: async () => [ticket, otherTicket] }) }));
     t.mock.method(GameModel, 'findOne', async () => null);
     t.mock.method(MatchTicketModel, 'findOne', (filter: any) => (
         filter.ownerType === 'user' ? Promise.resolve(ticket) : { sort: async () => otherTicket }
@@ -258,9 +266,8 @@ test('finding a match notifies spectators publicly and only each player personal
         white: { playerType: 'user', playerId: ids.owner },
         black: { playerType: 'user', playerId: ids.opponent },
     });
-    t.mock.method(GameModel, 'create', async () => game);
+    t.mock.method(GameModel, 'create', async () => [game]);
     t.mock.method(MatchTicketModel, 'deleteMany', async () => ({}));
-    t.mock.method(gameService, 'tryRunBotTurn', async () => null);
 
     assert.equal((await gameService.findGame(ids.owner)).status, 'matched');
     for (const client of [owner, opponent, viewer]) await client.flush();
@@ -296,7 +303,6 @@ test('a spectator can load a profile, open its game and receive real moves witho
     t.mock.method(GameModel, 'findOne', async () => game);
     t.mock.method(UserModel, 'findById', async () => ({ _id: ids.owner, name: 'Player' }));
     t.mock.method(game, 'save', async () => game);
-    t.mock.method(gameService, 'tryRunBotTurn', async () => null);
     const viewer = await openSocket(t, auth(ids.viewer));
     const headers = { Authorization: `Bearer ${auth(ids.viewer).token}` };
     const profile = await fetch(`${baseURL}/players/profile/${ids.owner}`, { headers });

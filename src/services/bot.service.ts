@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { getGameStatus } from '../chess/lib/applyMove/getGameStatus';
 import { GameModel } from '../models/Game.model';
 import { piecesToFen } from '../chess/lib/piecesToFen';
 import { applyEngineMove } from '../chess/lib/applyStockfishMove';
@@ -7,7 +9,25 @@ import { getIO } from '../socket/socket';
 import { gameFinalizerService } from './gameFinalizer.service';
 import { createEngine } from '../engines/EngineFactory';
 
-class BotService {
+export const botTurnFilter = {
+    status: 'active' as const,
+    $or: [
+        { currentTurn: 'white' as const, 'white.playerType': 'bot' as const },
+        { currentTurn: 'black' as const, 'black.playerType': 'bot' as const },
+    ],
+};
+
+export function dueBotTurnFilter(now = new Date()) {
+    return {
+        ...botTurnFilter,
+        $and: [
+            { $or: [{ botLeaseUntil: null }, { botLeaseUntil: { $lte: now } }] },
+            { $or: [{ botRetryAt: null }, { botRetryAt: { $lte: now } }] },
+        ],
+    };
+}
+
+export class BotService {
     private processingGames = new Set<string>();
 
     async makeBotMove(gameId: string) {
@@ -15,7 +35,19 @@ class BotService {
 
         this.processingGames.add(gameId);
 
+        const token = randomUUID();
+        let attempts = 0;
+        let engineName = '';
+        let claimed = false;
         try {
+            const claim = await GameModel.findOneAndUpdate(
+                { _id: gameId, ...dueBotTurnFilter() },
+                { $set: { botLeaseToken: token, botLeaseUntil: new Date(Date.now() + 30_000) } },
+                { returnDocument: 'after', timestamps: false },
+            ).select('_id +botAttempts');
+            if (!claim) return null;
+            claimed = true;
+            attempts = claim.botAttempts ?? 0;
             const game = await GameModel.findById(gameId);
             if (!game) throw new Error('GAME NOT FOUND');
             if (game.status !== 'active') return null;
@@ -23,6 +55,24 @@ class BotService {
             const activePlayer = game.currentTurn === 'white' ? game.white : game.black;
             if (activePlayer.playerType !== 'bot') return null;
 
+            engineName = activePlayer.engine ?? 'stockfish';
+            const status = getGameStatus({
+                pieces: normalizePieces(game.pieces),
+                currentTurn: game.currentTurn,
+                halfmoveClock: game.halfmoveClock,
+                positionHistory: game.positionHistory,
+            });
+            // Recover a crash after persisting the final move but before finalization.
+            if (status !== 'playing') {
+                await gameFinalizerService.finishGame({
+                    game,
+                    winner: status === 'checkmate' ? game.currentTurn === 'white' ? 'black' : 'white' : 'draw',
+                    finishedReason: status,
+                    botLeaseToken: token,
+                });
+                getIO().to(gameId).emit('game:update', game);
+                return { game, gameStatus: status };
+            }
             const version = game.__v;
             const turn = game.currentTurn;
             const pieces = normalizePieces(game.pieces);
@@ -60,7 +110,7 @@ class BotService {
                 pieces: freshPieces,
             });
 
-            if (!parsedMove) return null;
+            if (!parsedMove) throw new Error('ENGINE_UNPARSABLE_MOVE');
 
             const result = applyMoveToGameState({
                 pieces: freshPieces,
@@ -75,51 +125,44 @@ class BotService {
                 promotion: parsedMove.promotion,
             });
 
-            if (!result) return null;
+            if (!result) throw new Error('ENGINE_ILLEGAL_MOVE');
 
-            const updateResult = await GameModel.updateOne(
-                {
-                    _id: freshGame._id,
-                    __v: freshGame.__v,
-                    status: 'active',
-                    currentTurn: freshGame.currentTurn,
-                },
-                {
-                    $set: {
-                        pieces: result.pieces,
-                        currentTurn: result.currentTurn,
-                        moves: result.moves,
-                        lastMove: result.lastMove,
-                        halfmoveClock: result.halfmoveClock,
-                        fullmoveNumber: result.fullmoveNumber,
-                        positionHistory: result.positionHistory,
-                    },
-                    $inc: {
-                        __v: 1,
-                    },
-                }
-            );
-
-            if (updateResult.modifiedCount !== 1) {
-                return null;
-            }
-
-            const updatedGameDoc = await GameModel.findById(gameId);
-            if (!updatedGameDoc) throw new Error('GAME NOT FOUND');
-
+            const state = {
+                pieces: result.pieces,
+                currentTurn: result.currentTurn,
+                moves: result.moves,
+                lastMove: result.lastMove,
+                halfmoveClock: result.halfmoveClock,
+                fullmoveNumber: result.fullmoveNumber,
+                positionHistory: result.positionHistory,
+            };
             if (result.gameStatus !== 'playing') {
-                const winner =
-                    result.gameStatus === 'checkmate'
-                        ? result.currentTurn === 'white'
-                            ? 'black'
-                            : 'white'
-                        : 'draw';
-
+                // The final move and result commit together, even when the next side is human.
+                freshGame.set(state);
                 await gameFinalizerService.finishGame({
-                    game: updatedGameDoc,
-                    winner,
+                    game: freshGame,
+                    winner: result.gameStatus === 'checkmate'
+                        ? result.currentTurn === 'white' ? 'black' : 'white'
+                        : 'draw',
                     finishedReason: result.gameStatus,
+                    botLeaseToken: token,
                 });
+            } else {
+                const updateResult = await GameModel.updateOne(
+                    {
+                        _id: freshGame._id,
+                        __v: freshGame.__v,
+                        status: 'active',
+                        currentTurn: freshGame.currentTurn,
+                        botLeaseToken: token,
+                        botLeaseUntil: { $gt: new Date() },
+                    },
+                    {
+                        $set: { ...state, botAttempts: 0, botRetryAt: new Date(Date.now() + 500) },
+                        $inc: { __v: 1 },
+                    },
+                );
+                if (updateResult.modifiedCount !== 1) return null;
             }
 
             const finalGameDoc = await GameModel.findById(gameId);
@@ -132,21 +175,42 @@ class BotService {
 
             getIO().to(gameId).emit('game:update', updatedGame);
 
-            if (result.gameStatus === 'playing') {
-                setTimeout(() => {
-                    this.makeBotMove(gameId).catch(error => {
-                        console.log('BOT NEXT MOVE ERROR:', error);
-                    });
-                }, 500);
-            }
+            if (attempts > 0) this.log('bot_move_recovered', gameId, engineName, attempts);
 
             return {
                 game: updatedGame,
                 gameStatus: result.gameStatus,
             };
+        } catch (error) {
+            if (claimed) {
+                const attempt = attempts + 1;
+                const delay = Math.min(60_000, 1000 * 2 ** Math.min(attempt, 6));
+                await GameModel.updateOne(
+                    { _id: gameId, botLeaseToken: token },
+                    { $set: { botAttempts: attempt, botRetryAt: new Date(Date.now() + delay) } },
+                    { timestamps: false },
+                );
+                this.log('bot_move_retry', gameId, engineName, attempt,
+                    error instanceof Error ? (/^ENGINE_/.test(error.message) ? error.message : error.name) : 'UNKNOWN_ERROR', delay);
+            } else {
+                throw error;
+            }
+            return null;
         } finally {
-            this.processingGames.delete(gameId);
+            try {
+                if (claimed) await GameModel.updateOne(
+                    { _id: gameId, botLeaseToken: token },
+                    { $unset: { botLeaseToken: '', botLeaseUntil: '' } },
+                    { timestamps: false },
+                );
+            } finally {
+                this.processingGames.delete(gameId);
+            }
         }
+    }
+
+    private log(event: string, gameId: string, engine: string, attempt: number, reason?: string, retryInMs?: number) {
+        console.log(JSON.stringify({ time: new Date().toISOString(), event, gameId, engine, attempt, reason, retryInMs }));
     }
 }
 

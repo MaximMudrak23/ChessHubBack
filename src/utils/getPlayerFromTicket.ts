@@ -1,11 +1,12 @@
+import type { ClientSession } from 'mongoose';
 import { UserModel } from "../models/User.model";
 import { BotModel } from "../models/Bot.model";
 import { getPlayerIconsDTO } from "../dtos/player.dto";
 
-export async function getPlayerFromTicket(ticket: any) {
+export async function getPlayerFromTicket(ticket: any, session: ClientSession | null = null) {
     const entity = ticket.ownerType === 'user'
-        ? await UserModel.findById(ticket.ownerId)
-        : await BotModel.findById(ticket.ownerId);
+        ? await UserModel.findById(ticket.ownerId).session(session)
+        : await BotModel.findById(ticket.ownerId).session(session);
 
     if (!entity) return null;
 

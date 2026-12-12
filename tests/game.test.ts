@@ -56,13 +56,18 @@ function fixture(t: TestContext, overrides: Record<string, unknown> = {}) {
         __v: 0,
         ...overrides,
     });
+    t.mock.method(mongoose.connection, 'transaction', async (fn: any) => fn({}));
+    t.mock.method(GameModel, 'exists', () => ({ session: async () => ({ _id: ids.game }) }));
     const save = t.mock.method(game, 'save', async () => game);
     const find = t.mock.method(GameModel, 'findById', async () => game);
     const elo = t.mock.method(UserModel, 'findByIdAndUpdate', async () => null);
     t.mock.method(UserModel, 'findById', async () => null);
     const broadcast = t.mock.fn();
     const emit = t.mock.method(io, 'to', () => ({ emit: broadcast }));
-    const botTurn = t.mock.method(gameService, 'tryRunBotTurn', async () => null);
+    const botTurn = t.mock.method(botService, 'makeBotMove');
+    t.mock.method(GameModel, 'findOneAndUpdate', () => ({ select: async () =>
+        game.status === 'active' && game[game.currentTurn].playerType === 'bot' ? game : null,
+    }));
     t.mock.method(console, 'log', () => {});
     return { game, save, find, elo, emit, broadcast, botTurn };
 }
@@ -231,7 +236,7 @@ test('both participants can make legal moves in turn', async t => {
     ]);
     assert.equal(save.mock.callCount(), 2);
     assert.equal(emit.mock.callCount(), 2);
-    assert.equal(botTurn.mock.callCount(), 2);
+    assert.equal(botTurn.mock.callCount(), 0);
 });
 
 for (const [user, winner] of [[ids.white, 'black'], [ids.black, 'white']] as const) {
@@ -249,7 +254,7 @@ for (const [user, winner] of [[ids.white, 'black'], [ids.black, 'white']] as con
         assert.equal(result.body.game.finishedAt, game.finishedAt.toISOString());
         const finishedAt = game.finishedAt.getTime();
         assert.equal(save.mock.callCount(), 1);
-        assert.deepEqual(elo.mock.calls.map(call => call.arguments), [
+        assert.deepEqual(elo.mock.calls.map(call => call.arguments.slice(0, 2)), [
             [game[winner].playerId, { $inc: { elo: 24 } }],
             [game[winner === 'white' ? 'black' : 'white'].playerId, { $inc: { elo: -24 } }],
         ]);
@@ -375,7 +380,7 @@ test('participant cannot submit a human move during the bot turn', async t => {
     assert.equal(save.mock.callCount(), 0);
 });
 
-test('authenticated active-game lookup resumes a bot only in the requesting user game', async t => {
+test('authenticated active-game lookup only reads the requesting user game', async t => {
     const { game, botTurn } = fixture(t, { currentTurn: 'black', black: { playerType: 'bot', playerId: ids.black } });
     const find = t.mock.method(GameModel, 'findOne', async () => game);
     assert.equal((await request('/active-game', undefined, ids.white)).status, 200);
@@ -386,10 +391,10 @@ test('authenticated active-game lookup resumes a bot only in the requesting user
             { 'black.playerType': 'user', 'black.playerId': ids.white },
         ],
     });
-    assert.deepEqual(botTurn.mock.calls[0].arguments, [ids.game]);
+    assert.equal(botTurn.mock.callCount(), 0);
     find.mock.mockImplementation(async () => null);
     assert.equal((await request('/active-game', undefined, ids.outsider)).body.game, null);
-    assert.equal(botTurn.mock.callCount(), 1);
+    assert.equal(botTurn.mock.callCount(), 0);
 });
 
 test('bot still applies a legal engine move through its internal service', async t => {
@@ -398,8 +403,10 @@ test('bot still applies a legal engine move through its internal service', async
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const engine = t.mock.method(StockfishEngine.prototype, 'getBestMove', async () => 'e7e5');
     const update = t.mock.method(GameModel, 'updateOne', async (_filter: any, value: any) => {
-        game.set(value.$set);
-        game.__v += value.$inc.__v;
+        if (value.$inc) {
+            game.set(value.$set);
+            game.__v += value.$inc.__v;
+        }
         return { modifiedCount: 1 };
     });
     const result = await botService.makeBotMove(ids.game);
@@ -414,8 +421,12 @@ test('bot still applies a legal engine move through its internal service', async
     assert.deepEqual(broadcast.mock.calls[1].arguments[1].positionHistory, expectedHistory);
     assert.equal(save.mock.callCount(), 1);
     assert.equal(engine.mock.callCount(), 1);
-    assert.equal(update.mock.callCount(), 1);
-    assert.deepEqual(update.mock.calls[0].arguments[0], { _id: game._id, __v: 0, status: 'active', currentTurn: 'black' });
+    assert.equal(update.mock.callCount(), 2);
+    const filter = update.mock.calls[0].arguments[0];
+    assert.deepEqual({ _id: filter._id, __v: filter.__v, status: filter.status, currentTurn: filter.currentTurn },
+        { _id: game._id, __v: 0, status: 'active', currentTurn: 'black' });
+    assert.equal(typeof filter.botLeaseToken, 'string');
+    assert.ok(filter.botLeaseUntil.$gt instanceof Date);
     assert.equal(await botService.makeBotMove(ids.game), null);
     assert.equal(engine.mock.callCount(), 1);
 });
@@ -566,27 +577,22 @@ test('Socket.IO room subscriptions and forged mutation events cannot change a ga
     assert.equal(botTurn.mock.callCount(), 0);
 });
 
-test('authorized human move still schedules the next bot turn', async t => {
+test('human move persists a bot turn without directly starting an engine', async t => {
     const { botTurn } = fixture(t, { black: { playerType: 'bot', playerId: ids.black } });
-    botTurn.mock.restore();
-    t.mock.timers.enable({ apis: ['setTimeout'] });
-    const bot = t.mock.method(botService, 'makeBotMove', async () => null);
-    assert.equal((await request('/move', move, ids.white)).status, 200);
-    t.mock.timers.tick(500);
-    assert.equal(bot.mock.callCount(), 1);
-    assert.deepEqual(bot.mock.calls[0].arguments, [ids.game]);
+    const result = await request('/move', move, ids.white);
+    assert.equal(result.status, 200);
+    assert.equal(result.body.game.currentTurn, 'black');
+    assert.equal(botTurn.mock.callCount(), 0);
 });
 
-test('participant lookup reconciles a terminal game without relying on public reads', async t => {
+test('participant lookup is read-only even for a terminal position', async t => {
     const { game, save, elo, botTurn } = fixture(t, { pieces: checkmatePieces });
     t.mock.method(GameModel, 'findOne', async () => game);
     const result = await request('/active-game', undefined, ids.white);
     assert.equal(result.status, 200);
-    assert.equal(result.body.game, null);
-    assert.equal(game.status, 'finished');
-    assert.equal(game.winner, 'black');
-    assert.equal(save.mock.callCount(), 1);
-    assert.equal(elo.mock.callCount(), 2);
+    assert.equal(result.body.game.status, 'active');
+    assert.equal(save.mock.callCount(), 0);
+    assert.equal(elo.mock.callCount(), 0);
     assert.equal(botTurn.mock.callCount(), 0);
 });
 
@@ -598,8 +604,10 @@ test('bot checkmate still finalizes the game and releases the bot', async t => {
     });
     t.mock.method(StockfishEngine.prototype, 'getBestMove', async () => 'c2b2');
     t.mock.method(GameModel, 'updateOne', async (_filter: any, value: any) => {
-        game.set(value.$set);
-        game.__v += value.$inc.__v;
+        if (value.$inc) {
+            game.set(value.$set);
+            game.__v += value.$inc.__v;
+        }
         return { modifiedCount: 1 };
     });
     const bot = { _id: ids.black, status: 'playing', save: async () => {} };
