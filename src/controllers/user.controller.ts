@@ -2,19 +2,56 @@ import { Response } from 'express';
 import { AuthRequest } from '../middleware/auth.middleware';
 import { userService } from '../services/user.service';
 import { isAppearanceId } from '../utils/appearance';
-import { isPieceDisplayMode } from '../utils/gameplay';
+import {
+    isAnnotationClearMode,
+    isAnnotationStyle,
+    isPieceDisplayMode,
+    isSquareHoverMode,
+    type GameplaySettings,
+} from '../utils/gameplay';
 
 export async function updateGameplay(req: AuthRequest, res: Response) {
     try {
         const existingUserID = req.userId;
         if (!existingUserID) return res.status(401).json({ message: 'Unauthorized' });
 
-        const { pieceDisplayMode } = req.body ?? {};
-        if (!isPieceDisplayMode(pieceDisplayMode)) {
-            return res.status(400).json({ message: 'pieceDisplayMode must be missing-pieces or net-difference' });
+        const { pieceDisplayMode, annotationClearMode, annotationStyle, squareHoverMode } = req.body ?? {};
+        if (
+            pieceDisplayMode === undefined &&
+            annotationClearMode === undefined &&
+            annotationStyle === undefined &&
+            squareHoverMode === undefined
+        ) {
+            return res.status(400).json({ message: 'At least one gameplay setting is required' });
         }
 
-        const user = await userService.updateGameplay(existingUserID, pieceDisplayMode);
+        const settings: Partial<GameplaySettings> = {};
+        if (pieceDisplayMode !== undefined) {
+            if (!isPieceDisplayMode(pieceDisplayMode)) {
+                return res.status(400).json({ message: 'pieceDisplayMode must be missing-pieces or net-difference' });
+            }
+            settings.pieceDisplayMode = pieceDisplayMode;
+        }
+        if (annotationClearMode !== undefined) {
+            if (!isAnnotationClearMode(annotationClearMode)) {
+                return res.status(400).json({ message: 'annotationClearMode must be outside-click or clicks-and-moves' });
+            }
+            settings.annotationClearMode = annotationClearMode;
+        }
+        if (annotationStyle !== undefined) {
+            if (!isAnnotationStyle(annotationStyle)) {
+                return res.status(400).json({ message: 'annotationStyle must be chess-com or lichess' });
+            }
+            settings.annotationStyle = annotationStyle;
+        }
+        if (squareHoverMode !== undefined) {
+            if (!isSquareHoverMode(squareHoverMode)) {
+                return res.status(400).json({ message: 'squareHoverMode must be always, while-dragging or off' });
+            }
+            settings.squareHoverMode = squareHoverMode;
+        }
+
+        const user = await userService.updateGameplay(existingUserID, settings);
         return res.status(200).json({ user });
     } catch (error: any) {
         console.log('UPDATE GAMEPLAY ERROR:', error);

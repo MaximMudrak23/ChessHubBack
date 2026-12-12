@@ -2,13 +2,13 @@ import { UserModel } from "../models/User.model";
 import { getSelfUserDTO } from "../dtos/user.dto";
 import { uploadAvatarToCloudinary } from '../utils/uploadAvatar';
 import type { Appearance } from '../utils/appearance';
-import type { PieceDisplayMode } from '../utils/gameplay';
+import type { GameplaySettings } from '../utils/gameplay';
 
 class UserService {
-    async updateGameplay(userID: string, pieceDisplayMode: PieceDisplayMode) {
+    async updateGameplay(userID: string, settings: Partial<GameplaySettings>) {
         const updatedUser = await UserModel.findByIdAndUpdate(
             userID,
-            { $set: { pieceDisplayMode } },
+            { $set: settings },
             { returnDocument: 'after', runValidators: true },
         );
         if (!updatedUser) throw new Error('USER NOT FOUND');

@@ -1,5 +1,10 @@
 import { normalizeMenuBackground } from '../utils/appearance';
-import { DEFAULT_PIECE_DISPLAY_MODE } from '../utils/gameplay';
+import {
+    DEFAULT_ANNOTATION_CLEAR_MODE,
+    DEFAULT_ANNOTATION_STYLE,
+    DEFAULT_PIECE_DISPLAY_MODE,
+    DEFAULT_SQUARE_HOVER_MODE,
+} from '../utils/gameplay';
 
 export function getPublicUserDTO(user: any) {
     return {
@@ -57,5 +62,8 @@ export function getSelfUserDTO(user: any) {
         pieceSet: user.pieceSet ?? 'default',
         menuBackground: normalizeMenuBackground(user.menuBackground),
         pieceDisplayMode: user.pieceDisplayMode ?? DEFAULT_PIECE_DISPLAY_MODE,
+        annotationClearMode: user.annotationClearMode ?? DEFAULT_ANNOTATION_CLEAR_MODE,
+        annotationStyle: user.annotationStyle ?? DEFAULT_ANNOTATION_STYLE,
+        squareHoverMode: user.squareHoverMode ?? DEFAULT_SQUARE_HOVER_MODE,
     };
 }

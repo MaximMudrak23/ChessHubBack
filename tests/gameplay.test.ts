@@ -10,6 +10,7 @@ import { Types } from 'mongoose';
 import { UserModel } from '../src/models/User.model';
 import authRoutes from '../src/routes/auth.routes';
 import userRoutes from '../src/routes/user.routes';
+import type { GameplaySettings } from '../src/utils/gameplay';
 
 const app = express();
 app.use(express.json());
@@ -56,29 +57,36 @@ async function request(method: string, path: string, body?: unknown, authToken: 
     return { status: response.status, body: await response.json() };
 }
 
-test('new users receive the default and the model rejects unsupported modes', async () => {
+test('new users receive gameplay defaults and the model rejects unsupported modes', async () => {
     const user = new UserModel(account);
     await user.validate();
     assert.equal(user.pieceDisplayMode, 'missing-pieces');
-    await assert.rejects(new UserModel({ ...account, pieceDisplayMode: 'invalid' }).validate(), {
-        name: 'ValidationError',
-        message: /pieceDisplayMode/,
-    });
+    assert.equal(user.annotationClearMode, 'outside-click');
+    assert.equal(user.annotationStyle, 'chess-com');
+    assert.equal(user.squareHoverMode, 'always');
+    for (const field of ['pieceDisplayMode', 'annotationClearMode', 'annotationStyle', 'squareHoverMode'] as const) {
+        await assert.rejects(new UserModel({ ...account, [field]: 'invalid' }).validate(), {
+            name: 'ValidationError',
+            message: new RegExp(field),
+        });
+    }
 });
 
-test('a legacy account gets the default and can persist either mode for later logins', async t => {
-    let stored: typeof account & { pieceDisplayMode?: string } = { ...account };
+test('a legacy account gets defaults and can update gameplay settings independently or together', async t => {
+    type Settings = Partial<GameplaySettings>;
+    let stored: typeof account & Settings = { ...account };
+    const writes: Settings[] = [];
     t.mock.method(UserModel.collection, 'findOne', async () => stored);
-    const updateUser = t.mock.method(UserModel.collection, 'findOneAndUpdate', async (
+    t.mock.method(UserModel.collection, 'findOneAndUpdate', async (
         filter: { _id: Types.ObjectId },
-        update: { $set: { pieceDisplayMode: string; updatedAt: Date } },
+        update: { $set: Settings & { updatedAt: Date } },
         options: { returnDocument: string },
     ) => {
         assert.deepEqual(filter, { _id: account._id });
         assert.equal(options.returnDocument, 'after');
         const { updatedAt, ...settings } = update.$set;
         assert.ok(updatedAt instanceof Date);
-        assert.deepEqual(Object.keys(settings), ['pieceDisplayMode']);
+        writes.push(settings);
         stored = { ...stored, ...settings };
         return stored;
     });
@@ -88,11 +96,30 @@ test('a legacy account gets the default and can persist either mode for later lo
     for (const result of [await login(), await me()]) {
         assert.equal(result.status, 200);
         assert.equal(result.body.user.pieceDisplayMode, 'missing-pieces');
+        assert.equal(result.body.user.annotationClearMode, 'outside-click');
+        assert.equal(result.body.user.annotationStyle, 'chess-com');
+        assert.equal(result.body.user.squareHoverMode, 'always');
     }
 
-    for (const pieceDisplayMode of ['net-difference', 'missing-pieces']) {
+    const updates: Settings[] = [
+        { pieceDisplayMode: 'net-difference' },
+        { annotationClearMode: 'clicks-and-moves' },
+        { annotationStyle: 'lichess' },
+        { squareHoverMode: 'while-dragging' },
+        { pieceDisplayMode: 'missing-pieces' },
+        { annotationStyle: 'chess-com', squareHoverMode: 'off' },
+        { pieceDisplayMode: 'net-difference', annotationClearMode: 'outside-click', squareHoverMode: 'always' },
+    ];
+    let expected: GameplaySettings = {
+        pieceDisplayMode: 'missing-pieces',
+        annotationClearMode: 'outside-click',
+        annotationStyle: 'chess-com',
+        squareHoverMode: 'always',
+    };
+    for (const settings of updates) {
+        expected = { ...expected, ...settings };
         const patch = await request('PATCH', '/users/gameplay', {
-            pieceDisplayMode,
+            ...settings,
             userId: new Types.ObjectId().toString(),
             role: 'admin',
         });
@@ -104,24 +131,55 @@ test('a legacy account gets the default and can persist either mode for later lo
 
         for (const result of [patch, await login(), await me()]) {
             assert.equal(result.status, 200);
-            assert.equal(result.body.user.pieceDisplayMode, pieceDisplayMode);
+            assert.equal(result.body.user.pieceDisplayMode, expected.pieceDisplayMode);
+            assert.equal(result.body.user.annotationClearMode, expected.annotationClearMode);
+            assert.equal(result.body.user.annotationStyle, expected.annotationStyle);
+            assert.equal(result.body.user.squareHoverMode, expected.squareHoverMode);
         }
     }
-    assert.equal(updateUser.mock.callCount(), 2);
+    assert.deepEqual(writes, updates);
 });
 
 test('unauthorized and invalid gameplay requests are rejected before reaching MongoDB', async t => {
     const updateUser = t.mock.method(UserModel.collection, 'findOneAndUpdate', async () => null);
     for (const authToken of [null, 'invalid', jwt.sign({}, secret)]) {
-        const result = await request('PATCH', '/users/gameplay', { pieceDisplayMode: 'net-difference' }, authToken);
+        const result = await request('PATCH', '/users/gameplay', { squareHoverMode: 'off' }, authToken);
         assert.equal(result.status, 401);
     }
 
-    for (const pieceDisplayMode of [undefined, null, '', 'NET-DIFFERENCE', 1, ['missing-pieces'], { $ne: null }]) {
-        const result = await request('PATCH', '/users/gameplay', { pieceDisplayMode });
+    for (const body of [undefined, {}, { role: 'admin' }]) {
+        assert.deepEqual(await request('PATCH', '/users/gameplay', body), {
+            status: 400,
+            body: { message: 'At least one gameplay setting is required' },
+        });
+    }
+
+    for (const pieceDisplayMode of [null, '', 'NET-DIFFERENCE', 1, ['missing-pieces'], { $ne: null }]) {
+        const result = await request('PATCH', '/users/gameplay', { pieceDisplayMode, annotationClearMode: 'outside-click' });
         assert.deepEqual(result, {
             status: 400,
             body: { message: 'pieceDisplayMode must be missing-pieces or net-difference' },
+        });
+    }
+    for (const annotationClearMode of [null, '', 'OUTSIDE-CLICK', 1, ['outside-click'], { $ne: null }]) {
+        const result = await request('PATCH', '/users/gameplay', { pieceDisplayMode: 'missing-pieces', annotationClearMode });
+        assert.deepEqual(result, {
+            status: 400,
+            body: { message: 'annotationClearMode must be outside-click or clicks-and-moves' },
+        });
+    }
+    for (const annotationStyle of [null, '', 'LICHESS', 1, ['lichess'], { $ne: null }]) {
+        const result = await request('PATCH', '/users/gameplay', { annotationClearMode: 'outside-click', annotationStyle });
+        assert.deepEqual(result, {
+            status: 400,
+            body: { message: 'annotationStyle must be chess-com or lichess' },
+        });
+    }
+    for (const squareHoverMode of [null, '', 'ALWAYS', 1, ['off'], { $ne: null }]) {
+        const result = await request('PATCH', '/users/gameplay', { annotationStyle: 'lichess', squareHoverMode });
+        assert.deepEqual(result, {
+            status: 400,
+            body: { message: 'squareHoverMode must be always, while-dragging or off' },
         });
     }
     assert.equal(updateUser.mock.callCount(), 0);

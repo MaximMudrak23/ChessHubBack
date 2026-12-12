@@ -1,6 +1,15 @@
 import mongoose from 'mongoose';
 import { isAppearanceId, normalizeMenuBackground } from '../utils/appearance';
-import { DEFAULT_PIECE_DISPLAY_MODE, PIECE_DISPLAY_MODES } from '../utils/gameplay';
+import {
+    ANNOTATION_CLEAR_MODES,
+    ANNOTATION_STYLES,
+    DEFAULT_ANNOTATION_CLEAR_MODE,
+    DEFAULT_ANNOTATION_STYLE,
+    DEFAULT_PIECE_DISPLAY_MODE,
+    DEFAULT_SQUARE_HOVER_MODE,
+    PIECE_DISPLAY_MODES,
+    SQUARE_HOVER_MODES,
+} from '../utils/gameplay';
 
 const userIconSchema = new mongoose.Schema({
     title: String,
@@ -145,6 +154,27 @@ const userSchema = new mongoose.Schema({
         enum: PIECE_DISPLAY_MODES,
         required: true,
         default: DEFAULT_PIECE_DISPLAY_MODE,
+    },
+
+    annotationClearMode: {
+        type: String,
+        enum: ANNOTATION_CLEAR_MODES,
+        required: true,
+        default: DEFAULT_ANNOTATION_CLEAR_MODE,
+    },
+
+    annotationStyle: {
+        type: String,
+        enum: ANNOTATION_STYLES,
+        required: true,
+        default: DEFAULT_ANNOTATION_STYLE,
+    },
+
+    squareHoverMode: {
+        type: String,
+        enum: SQUARE_HOVER_MODES,
+        required: true,
+        default: DEFAULT_SQUARE_HOVER_MODE,
     },
 }, {
     timestamps: true,
