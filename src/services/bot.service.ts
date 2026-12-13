@@ -6,6 +6,8 @@ import { applyEngineMove } from '../chess/lib/applyStockfishMove';
 import { applyMoveToGameState } from '../chess/applyMoveToGameState';
 import { normalizePieces } from '../chess/lib/normalizePieces';
 import { getIO } from '../socket/socket';
+import { advanceClock, serializeGame } from '../chess/gameClock';
+import { gameClockService } from './gameClock.service';
 import { gameFinalizerService } from './gameFinalizer.service';
 import { createEngine } from '../engines/EngineFactory';
 
@@ -54,6 +56,7 @@ export class BotService {
 
             const activePlayer = game.currentTurn === 'white' ? game.white : game.black;
             if (activePlayer.playerType !== 'bot') return null;
+            if (await gameClockService.expireIfDue(game)) return { game, gameStatus: 'timeout' as const };
 
             engineName = activePlayer.engine ?? 'stockfish';
             const status = getGameStatus({
@@ -127,6 +130,11 @@ export class BotService {
 
             if (!result) throw new Error('ENGINE_ILLEGAL_MOVE');
 
+            const movedAt = Date.now();
+            if (await gameClockService.expireIfDue(freshGame, movedAt)) {
+                return { game: freshGame, gameStatus: 'timeout' as const };
+            }
+
             const state = {
                 pieces: result.pieces,
                 currentTurn: result.currentTurn,
@@ -158,7 +166,12 @@ export class BotService {
                         botLeaseUntil: { $gt: new Date() },
                     },
                     {
-                        $set: { ...state, botAttempts: 0, botRetryAt: new Date(Date.now() + 500) },
+                        $set: {
+                            ...state,
+                            ...(freshGame.clock && { clock: advanceClock(freshGame.clock, turn, movedAt) }),
+                            botAttempts: 0,
+                            botRetryAt: new Date(movedAt + 500),
+                        },
                         $inc: { __v: 1 },
                     },
                 );
@@ -169,7 +182,7 @@ export class BotService {
             if (!finalGameDoc) throw new Error('GAME NOT FOUND');
 
             const updatedGame = {
-                ...finalGameDoc.toObject(),
+                ...serializeGame(finalGameDoc),
                 moveMeta: result.moveMeta,
             };
 

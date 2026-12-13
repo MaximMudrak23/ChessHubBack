@@ -1,21 +1,23 @@
-import { GameModel } from '../models/Game.model';
+import { getRatings, INITIAL_GAME_RATING, type GameRatings } from '../chess/types/gameMode.types';
+import { GameModel, type GameDocument } from '../models/Game.model';
 import mongoose, { type ClientSession } from 'mongoose';
 import { UserModel } from '../models/User.model';
 import { BotModel } from '../models/Bot.model';
+import { MatchTicketModel } from '../models/MatchTicket.model';
 import { botQueueService } from './botQueue.service';
-import { getIO, getPlayerRoom } from '../socket/socket';
+import { getIO, getPlayerRoom, getUserRoom, publishMatchmakingCounts } from '../socket/socket';
 
 type Winner = 'white' | 'black' | 'draw' | null;
 
 type FinishGameInput = {
-    game: any;
+    game: GameDocument;
     winner: Winner;
     finishedReason: string;
     botLeaseToken?: string;
 };
 
 class GameFinalizerService {
-    private emitActiveGameCleared(game: any) {
+    private emitActiveGameCleared(game: GameDocument) {
         getIO()
             .to(getPlayerRoom(String(game.white.playerId)))
             .emit('player:active-game:update', null);
@@ -25,7 +27,7 @@ class GameFinalizerService {
             .emit('player:active-game:update', null);
     }
 
-    private async releaseBots(game: any, session: ClientSession) {
+    private async releaseBots(game: GameDocument, session: ClientSession) {
         const released: string[] = [];
         const players = [game.white, game.black];
 
@@ -47,35 +49,27 @@ class GameFinalizerService {
         return released;
     }
 
-    private async updateElo(game: any, winner: Winner, session: ClientSession) {
-        if (winner !== 'white' && winner !== 'black') return;
+    private async updateElo(game: GameDocument, winner: Winner, session: ClientSession) {
+        const updatedUsers: { id: string; ratings: GameRatings }[] = [];
+        if (winner !== 'white' && winner !== 'black') return updatedUsers;
 
-        const winnerPlayer = winner === 'white' ? game.white : game.black;
-        const loserPlayer = winner === 'white' ? game.black : game.white;
+        const loser = winner === 'white' ? 'black' : 'white';
+        for (const [side, change] of [[winner, 24], [loser, -24]] as const) {
+            const player = game[side];
+            const field = `ratings.${game.mode}`;
+            const update = game.mode ? [
+                { $set: { [field]: { $add: [{ $ifNull: [`$${field}`, INITIAL_GAME_RATING] }, change] } } },
+            ] : { $inc: { elo: change } };
+            const options = { session, updatePipeline: Boolean(game.mode), returnDocument: 'after' as const };
+            const updated = player.playerType === 'user'
+                ? await UserModel.findByIdAndUpdate(player.playerId, update, options)
+                : await BotModel.findByIdAndUpdate(player.playerId, update, options);
 
-        if (winnerPlayer.playerType === 'user') {
-            await UserModel.findByIdAndUpdate(winnerPlayer.playerId, {
-                $inc: { elo: 24 },
-            }, { session });
+            if (game.mode && player.playerType === 'user' && updated) {
+                updatedUsers.push({ id: String(player.playerId), ratings: getRatings(updated.ratings) });
+            }
         }
-
-        if (loserPlayer.playerType === 'user') {
-            await UserModel.findByIdAndUpdate(loserPlayer.playerId, {
-                $inc: { elo: -24 },
-            }, { session });
-        }
-
-        if (winnerPlayer.playerType === 'bot') {
-            await BotModel.findByIdAndUpdate(winnerPlayer.playerId, {
-                $inc: { elo: 24 },
-            }, { session });
-        }
-
-        if (loserPlayer.playerType === 'bot') {
-            await BotModel.findByIdAndUpdate(loserPlayer.playerId, {
-                $inc: { elo: -24 },
-            }, { session });
-        }
+        return updatedUsers;
     }
 
     async finishGame(input: FinishGameInput) {
@@ -89,9 +83,10 @@ class GameFinalizerService {
         game.winner = winner;
         game.finishedReason = finishedReason;
         game.finishedAt = new Date();
+        game.clock = undefined;
 
         // Completion, ratings and bot release commit together, including after a restart.
-        const released = await mongoose.connection.transaction(async session => {
+        const { released, updatedUsers, deletedCount } = await mongoose.connection.transaction(async session => {
             if (input.botLeaseToken) {
                 const ownsLease = await GameModel.exists({
                     _id: game._id, botLeaseToken: input.botLeaseToken,
@@ -100,9 +95,21 @@ class GameFinalizerService {
                 if (!ownsLease) throw new Error('BOT_LEASE_LOST');
             }
             await game.save({ session });
-            await this.updateElo(game, winner, session);
-            return this.releaseBots(game, session);
+            // Stale tickets from older searches must not become eligible on completion.
+            const userIds = [game.white, game.black]
+                .filter(player => player.playerType === 'user')
+                .map(player => player.playerId);
+            const deletion = userIds.length ? await MatchTicketModel.deleteMany({
+                ownerType: 'user', ownerId: { $in: userIds }, status: 'searching',
+            }, { session }) : null;
+            const updatedUsers = await this.updateElo(game, winner, session);
+            const released = await this.releaseBots(game, session);
+            return { released, updatedUsers, deletedCount: deletion?.deletedCount ?? 0 };
         });
+        if (deletedCount > 0) void publishMatchmakingCounts();
+        for (const user of updatedUsers) {
+            getIO().to(getUserRoom(user.id)).emit('user:ratings:update', user.ratings);
+        }
         this.emitActiveGameCleared(game);
         for (const botId of released) botQueueService.scheduleBotSearch(botId);
 

@@ -1,3 +1,4 @@
+import { getRatings } from '../chess/types/gameMode.types';
 import { normalizeMenuBackground } from '../utils/appearance';
 import {
     DEFAULT_ANNOTATION_CLEAR_MODE,
@@ -7,11 +8,13 @@ import {
 } from '../utils/gameplay';
 
 export function getPublicUserDTO(user: any) {
+    const ratings = getRatings(user.ratings);
     return {
         id: user._id,
         isBot: false,
         name: user.name,
-        elo: user.elo,
+        elo: ratings.rapid,
+        ratings,
         userIcons: user.userIcons,
         description: user.description,
         avatarURL: user.avatarURL,
@@ -22,12 +25,14 @@ export function getPublicUserDTO(user: any) {
 }
 
 export function getPrivateUserDTO(user: any) {
+    const ratings = getRatings(user.ratings);
     return {
         id: user._id,
         isBot: false,
         name: user.name,
         email: user.email,
-        elo: user.elo,
+        elo: ratings.rapid,
+        ratings,
         role: user.role,
         userIcons: user.userIcons,
         description: user.description,
@@ -42,12 +47,14 @@ export function getPrivateUserDTO(user: any) {
 }
 
 export function getSelfUserDTO(user: any) {
+    const ratings = getRatings(user.ratings);
     return {
         id: user._id,
         isBot: false,
         name: user.name,
         email: user.email,
-        elo: user.elo,
+        elo: ratings.rapid,
+        ratings,
         role: user.role,
         userIcons: user.userIcons,
         description: user.description,

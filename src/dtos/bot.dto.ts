@@ -1,4 +1,6 @@
+import { getRatings } from '../chess/types/gameMode.types';
 export function getPublicBotDTO(bot: any) {
+    const ratings = getRatings(bot.ratings);
     return {
         id: bot._id,
         isBot: true,
@@ -9,11 +11,13 @@ export function getPublicBotDTO(bot: any) {
         userIcons: bot.userIcons,
         profileBackground: bot.profileBackground,
         profileSong: bot.profileSong,
-        elo: bot.elo,
+        elo: ratings.rapid,
+        ratings,
     };
 }
 
 export function getPrivateBotDTO(bot: any) {
+    const ratings = getRatings(bot.ratings);
     return {
         id: bot._id,
         isBot: true,
@@ -26,7 +30,8 @@ export function getPrivateBotDTO(bot: any) {
         userIcons: bot.userIcons,
         profileBackground: bot.profileBackground,
         profileSong: bot.profileSong,
-        elo: bot.elo,
+        elo: ratings.rapid,
+        ratings,
         engine: bot.engine,
         skillLevel: bot.skillLevel,
         pgnFiles: bot.pgnFiles,

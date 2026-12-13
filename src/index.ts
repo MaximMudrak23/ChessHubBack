@@ -11,6 +11,7 @@ import adminRoutes from './routes/admin.routes';
 import gameRoutes from './routes/game.routes';
 
 import { connectDB } from './config/db';
+import { gameClockService } from './services/gameClock.service';
 import { botWorkerService } from './services/botWorker.service';
 import { botQueueService } from './services/botQueue.service';
 import { initSocket } from './socket/socket';
@@ -47,6 +48,7 @@ async function start() {
         server.listen(PORT, () => {
             console.log(`SERVER STARTED ON PORT ${PORT}`);
 
+            gameClockService.start();
             botWorkerService.start();
             botQueueService.start();
         });

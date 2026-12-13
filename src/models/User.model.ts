@@ -1,3 +1,4 @@
+import { ratingsSchema } from './ratings.schema';
 import mongoose from 'mongoose';
 import { isAppearanceId, normalizeMenuBackground } from '../utils/appearance';
 import {
@@ -104,6 +105,8 @@ const userSchema = new mongoose.Schema({
         type: String,
         required: true,
     },
+
+    ratings: { type: ratingsSchema, default: () => ({}) },
 
     elo: {
         type: Number,

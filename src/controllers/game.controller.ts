@@ -2,6 +2,8 @@ import { Request, Response } from 'express';
 import { AuthRequest } from '../middleware/auth.middleware';
 import { gameService } from '../services/game.service';
 import { isObjectIdOrHexString } from 'mongoose';
+import { serializeGame } from '../chess/gameClock';
+import { DEFAULT_GAME_MODE, isGameMode } from '../chess/types/gameMode.types';
 import type { Square } from '../chess/types/chess.types';
 
 export async function findGame(req: AuthRequest, res: Response) {
@@ -9,9 +11,11 @@ export async function findGame(req: AuthRequest, res: Response) {
         const userID = req.userId;
         if (!userID) return res.status(401).json({ message: 'Unauthorized' });
 
-        const result = await gameService.findGame(userID);
+        const { mode = DEFAULT_GAME_MODE } = req.body ?? {};
+        if (!isGameMode(mode)) return res.status(400).json({ message: 'Invalid game mode' });
+        const result = await gameService.findGame(userID, mode);
 
-        return res.status(200).json(result);
+        return res.status(200).json(result.status === 'searching' ? result : { ...result, game: serializeGame(result.game) });
     } catch (error: any) {
         console.log('FIND GAME ERROR:', error);
         if (error.message === 'USER NOT FOUND') return res.status(404).json({ message: 'User not found' });
@@ -82,7 +86,7 @@ export async function getGameById(req: Request, res: Response) {
 
         const existingGame = await gameService.getGameById(id);
 
-        return res.status(200).json({ game: existingGame });
+        return res.status(200).json({ game: serializeGame(existingGame) });
     } catch (error: any) {
         console.log('GET GAME BY ID ERROR:', error);
         if (error.message === 'GAME NOT FOUND') return res.status(404).json({ message: 'Game not found' });
@@ -97,7 +101,7 @@ export async function getActiveGame(req: AuthRequest, res: Response) {
 
         const activeGame = await gameService.getActiveGame(userID);
 
-        return res.status(200).json({ game: activeGame ?? null });
+        return res.status(200).json({ game: activeGame ? serializeGame(activeGame) : null });
     } catch (error) {
         console.log('GET ACTIVE GAME ERROR:', error);
         return res.status(500).json({ message: 'Server error' });

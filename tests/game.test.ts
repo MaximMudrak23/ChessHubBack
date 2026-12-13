@@ -8,6 +8,7 @@ import jwt from 'jsonwebtoken';
 import mongoose from 'mongoose';
 import gameRoutes from '../src/routes/game.routes';
 import { GameModel } from '../src/models/Game.model';
+import { MatchTicketModel } from '../src/models/MatchTicket.model';
 import { UserModel } from '../src/models/User.model';
 import { BotModel } from '../src/models/Bot.model';
 import { initialPieces } from '../src/chess/initialPieces';
@@ -57,6 +58,7 @@ function fixture(t: TestContext, overrides: Record<string, unknown> = {}) {
         ...overrides,
     });
     t.mock.method(mongoose.connection, 'transaction', async (fn: any) => fn({}));
+    t.mock.method(MatchTicketModel, 'deleteMany', async () => ({ deletedCount: 0 }));
     t.mock.method(GameModel, 'exists', () => ({ session: async () => ({ _id: ids.game }) }));
     const save = t.mock.method(game, 'save', async () => game);
     const find = t.mock.method(GameModel, 'findById', async () => game);
@@ -621,4 +623,18 @@ test('bot checkmate still finalizes the game and releases the bot', async t => {
     assert.equal(bot.status, 'idle');
     assert.ok(game.finishedAt instanceof Date);
     assert.equal(queue.mock.callCount(), 1);
+});
+
+
+test('find game accepts only the three presets and defaults to rapid', async t => {
+    const find = t.mock.method(gameService, 'findGame', async () => ({ status: 'searching' }));
+    for (const payload of [{ mode: '10+5' }, { mode: null }, { mode: { $ne: null } }]) {
+        assert.equal((await request('/find', payload, ids.white)).status, 400);
+    }
+    assert.equal(find.mock.callCount(), 0);
+
+    for (const [payload, mode] of [[{}, 'rapid'], [{ mode: 'bullet' }, 'bullet'], [{ mode: 'blitz' }, 'blitz']] as const) {
+        assert.equal((await request('/find', payload, ids.white)).status, 200);
+        assert.deepEqual(find.mock.calls.at(-1)?.arguments, [ids.white, mode]);
+    }
 });

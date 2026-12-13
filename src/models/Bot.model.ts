@@ -1,4 +1,5 @@
 import { isValidSkillLevel } from '../engines/engineConfig'; 
+import { ratingsSchema } from './ratings.schema';
 import mongoose from 'mongoose';
 
 const userIconSchema = new mongoose.Schema({
@@ -98,6 +99,8 @@ const botSchema = new mongoose.Schema({
         type: profileSongSchema,
         default: null,
     },
+
+    ratings: { type: ratingsSchema, default: () => ({}) },
 
     elo: {
         type: Number,

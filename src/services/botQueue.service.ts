@@ -2,7 +2,10 @@ import mongoose from 'mongoose';
 import { BotModel } from '../models/Bot.model';
 import { GameModel } from '../models/Game.model';
 import { MatchTicketModel } from '../models/MatchTicket.model';
+import { getRatings, isGameMode } from '../chess/types/gameMode.types';
 import { gameService } from './game.service';
+import { publishMatchmakingCounts } from '../socket/socket';
+import { chooseBotMode, getMatchmakingCounts } from './matchmakingCounts';
 
 class BotQueueService {
     private scheduledBots = new Set<string>();
@@ -25,12 +28,13 @@ class BotQueueService {
     }
 
     private async reconcileBot(botId: string, beginSearch = false) {
-        return mongoose.connection.transaction(async session => {
+        const result = await mongoose.connection.transaction(async session => {
             const bot = await BotModel.findOneAndUpdate(
                 { _id: botId, status: { $ne: 'disabled' } },
                 { $inc: { __v: 1 } }, { returnDocument: 'after', session, timestamps: false },
             );
             if (!bot) return null;
+            let queueChanged = false;
             const active = await GameModel.exists({
                 status: 'active',
                 $or: [
@@ -40,21 +44,27 @@ class BotQueueService {
             }).session(session);
             if (active) {
                 bot.status = 'playing';
-                await MatchTicketModel.deleteMany({ ownerType: 'bot', ownerId: bot._id }, { session });
+                const { deletedCount } = await MatchTicketModel.deleteMany({ ownerType: 'bot', ownerId: bot._id }, { session });
+                queueChanged = deletedCount > 0;
             } else {
                 if (bot.status === 'playing') bot.status = 'idle';
                 if (beginSearch && bot.status === 'idle') bot.status = 'searching';
                 if (bot.status === 'searching') {
-                    await MatchTicketModel.updateOne(
-                        { ownerType: 'bot', ownerId: bot._id, status: 'searching' },
-                        { $setOnInsert: { elo: bot.elo, searchStartedAt: new Date() } },
-                        { upsert: true, session },
-                    );
+                    const filter = { ownerType: 'bot', ownerId: bot._id, status: 'searching' } as const;
+                    const tickets = await MatchTicketModel.find(filter).limit(2).lean().session(session);
+                    if (tickets.length !== 1 || !isGameMode(tickets[0].mode)) {
+                        await MatchTicketModel.deleteMany(filter, { session });
+                        const mode = chooseBotMode(await getMatchmakingCounts(session));
+                        await MatchTicketModel.create([{ ...filter, mode, elo: getRatings(bot.ratings)[mode] }], { session });
+                        queueChanged = true;
+                    }
                 }
             }
             if (bot.isModified('status')) await bot.save({ session });
-            return bot.status;
+            return { status: bot.status, queueChanged };
         });
+        if (result?.queueChanged) void publishMatchmakingCounts();
+        return result?.status ?? null;
     }
 
     async startIdleBotsSearch() {

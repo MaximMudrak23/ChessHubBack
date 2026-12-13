@@ -4,17 +4,71 @@ import { BotModel } from '../models/Bot.model';
 import { UserModel } from '../models/User.model';
 import { MatchTicketModel } from '../models/MatchTicket.model';
 import { getPlayerFromTicket } from '../utils/getPlayerFromTicket';
+import { GAME_MODES } from '../chess/types/gameMode.types';
+import { createClock } from '../chess/gameClock';
 import { initialPieces } from '../chess/initialPieces';
 import { getRandomSides } from '../utils/getRandomSides';
-import { getIO, getPlayerRoom, getMatchmakingRoom } from '../socket/socket';
+import { getIO, getPlayerRoom, getMatchmakingRoom, getUserRoom, publishMatchmakingCounts } from '../socket/socket';
+
+const ELO_STEP = 200;
+const ELO_STEP_MS = 30_000;
+const MAX_ELO_RANGE = 1000;
 
 class MatchmakingService {
+    getEloRange(searchStartedAt: Date, now = Date.now()) {
+        const elapsed = Math.max(0, now - searchStartedAt.getTime());
+        const steps = 1 + Math.floor(elapsed / ELO_STEP_MS);
+        return Math.min(steps * ELO_STEP, MAX_ELO_RANGE);
+    }
+
+    async findOpponent(ticket: InstanceType<typeof MatchTicketModel>, now = Date.now()) {
+        const maxRange = this.getEloRange(ticket.searchStartedAt, now);
+        // A wider rating gap requires more time in the queue from both players.
+        const compatibleRanges = Array.from({ length: maxRange / ELO_STEP }, (_, step) => {
+            const range = (step + 1) * ELO_STEP;
+            return {
+                elo: { $gte: ticket.elo - range, $lte: ticket.elo + range },
+                ...(step > 0 ? { searchStartedAt: { $lte: new Date(now - step * ELO_STEP_MS) } } : {}),
+            };
+        });
+
+        const [opponent] = await MatchTicketModel.aggregate<{ _id: mongoose.Types.ObjectId }>([
+            {
+                $match: {
+                    _id: { $ne: ticket._id },
+                    ownerId: { $ne: ticket.ownerId },
+                    status: 'searching',
+                    mode: ticket.mode,
+                    $or: compatibleRanges,
+                },
+            },
+            { $set: { ratingDifference: { $abs: { $subtract: ['$elo', ticket.elo] } } } },
+            { $sort: { ratingDifference: 1, searchStartedAt: 1, _id: 1 } },
+            { $limit: 1 },
+            { $project: { _id: 1 } },
+        ]);
+        return opponent ?? null;
+    }
+
+    emitSearchStopped(userID: string) {
+        getIO().to(getUserRoom(userID)).emit('matchmaking:status:update', {
+            searching: false, eloRange: null, searchStartedAt: null,
+        });
+    }
+
     async match(firstTicketId: mongoose.Types.ObjectId, secondTicketId: mongoose.Types.ObjectId) {
         const game = await mongoose.connection.transaction(async session => {
             const tickets = await MatchTicketModel.find({
-                _id: { $in: [firstTicketId, secondTicketId] }, status: 'searching',
+                _id: { $in: [firstTicketId, secondTicketId] }, status: 'searching', mode: { $in: GAME_MODES },
             }).sort({ ownerType: 1, ownerId: 1 }).session(session);
             if (tickets.length !== 2 || String(tickets[0].ownerId) === String(tickets[1].ownerId)) return null;
+
+            const mode = tickets[0].mode;
+            if (tickets[1].mode !== mode) return null;
+
+            const now = Date.now();
+            const gap = Math.abs(tickets[0].elo - tickets[1].elo);
+            if (tickets.some(ticket => gap > this.getEloRange(ticket.searchStartedAt, now))) return null;
 
             // Write both participant documents before checking active games. Concurrent
             // matches involving either participant conflict and retry with a fresh snapshot.
@@ -52,6 +106,8 @@ class MatchmakingService {
                 white: firstSide === 'white' ? first : second,
                 black: firstSide === 'white' ? second : first,
                 pieces: initialPieces,
+                mode,
+                clock: createClock(mode),
                 status: 'active',
             }], { session });
             await MatchTicketModel.deleteMany({ $or: participants, status: 'searching' }, { session });
@@ -63,12 +119,14 @@ class MatchmakingService {
             return created;
         });
 
+        void publishMatchmakingCounts();
         // Never publish a game which might still be rolled back or retried.
         if (game) {
             for (const player of [game.white, game.black]) {
                 getIO().to(getPlayerRoom(String(player.playerId))).emit('player:active-game:update', game._id.toString());
                 if (player.playerType === 'user') {
                     getIO().to(getMatchmakingRoom(String(player.playerId))).emit('match:found', game._id.toString());
+                    this.emitSearchStopped(String(player.playerId));
                 }
             }
         }

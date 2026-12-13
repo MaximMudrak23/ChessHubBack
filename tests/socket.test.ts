@@ -214,21 +214,23 @@ test('watching another profile never subscribes to its private search status', a
     const anonymous = await openSocket(t);
     for (const client of [owner, viewer, anonymous]) await client.emit('player:watch', ids.owner);
 
-    t.mock.method(UserModel, 'findById', async () => ({ _id: ids.owner, elo: 1000 }));
+    t.mock.method(mongoose.connection, 'transaction', async (fn: any) => fn({}));
+    t.mock.method(UserModel, 'findByIdAndUpdate', async () => ({ _id: ids.owner, elo: 1000 }));
     t.mock.method(GameModel, 'findOne', async () => null);
     const started = new Date();
-    const ticket = { _id: 'ticket', ownerId: ids.owner, ownerType: 'user', searchStartedAt: started };
-    t.mock.method(MatchTicketModel, 'findOne', (filter: any) => (
-        filter.ownerType === 'user' ? Promise.resolve(ticket) : { sort: async () => null }
-    ));
-    t.mock.method(MatchTicketModel, 'deleteOne', async () => ({}));
+    const ticket = { _id: 'ticket', ownerId: ids.owner, ownerType: 'user', elo: 1000, mode: 'rapid', searchStartedAt: started };
+    t.mock.method(MatchTicketModel, 'findOneAndUpdate', async () => ticket);
+    t.mock.method(MatchTicketModel, 'findOne', () => ({ session: async () => null }));
+    t.mock.method(MatchTicketModel, 'aggregate', async () => []);
+    t.mock.method(MatchTicketModel, 'exists', async () => ({ _id: ticket._id }));
+    t.mock.method(MatchTicketModel, 'deleteMany', async () => ({}));
 
     assert.equal((await gameService.findGame(ids.owner)).status, 'searching');
     await gameService.cancelSearch(ids.owner);
     io.to(getPlayerRoom(ids.owner)).emit('player:active-game:update', ids.game);
     for (const client of [owner, viewer, anonymous]) await client.flush();
     assert.deepEqual(owner.events(), [
-        ['matchmaking:status:update', { searching: true, eloRange: 200, searchStartedAt: started.toISOString() }],
+        ['matchmaking:status:update', { searching: true, eloRange: 200, mode: 'rapid', searchStartedAt: started.toISOString() }],
         ['matchmaking:status:update', { searching: false, eloRange: null, searchStartedAt: null }],
         ['player:active-game:update', ids.game],
     ]);
@@ -247,8 +249,9 @@ test('finding a match notifies spectators publicly and only each player personal
     await viewer.emit('player:watch', ids.owner);
     await viewer.emit('matchmaking:join', ids.owner);
     await viewer.emit('game:join', getMatchmakingRoom(ids.owner));
-    const ticket = { _id: 'first-ticket', ownerId: ids.owner, ownerType: 'user', searchStartedAt: new Date() };
+    const ticket = { _id: 'first-ticket', ownerId: ids.owner, ownerType: 'user', elo: 1000, mode: 'rapid', searchStartedAt: new Date() };
     const otherTicket = { ...ticket, _id: 'second-ticket', ownerId: ids.opponent };
+    t.mock.method(UserModel, 'findByIdAndUpdate', async () => ({ _id: ids.owner, elo: 1000 }));
     t.mock.method(UserModel, 'findById', (id: string) => {
         const user = { _id: id, elo: 1000 };
         return { then: (resolve: any) => resolve(user), session: async () => user };
@@ -258,9 +261,9 @@ test('finding a match notifies spectators publicly and only each player personal
     t.mock.method(GameModel, 'exists', () => ({ session: async () => null }));
     t.mock.method(MatchTicketModel, 'find', () => ({ sort: () => ({ session: async () => [ticket, otherTicket] }) }));
     t.mock.method(GameModel, 'findOne', async () => null);
-    t.mock.method(MatchTicketModel, 'findOne', (filter: any) => (
-        filter.ownerType === 'user' ? Promise.resolve(ticket) : { sort: async () => otherTicket }
-    ));
+    t.mock.method(MatchTicketModel, 'findOneAndUpdate', async () => ticket);
+    t.mock.method(MatchTicketModel, 'findOne', () => ({ session: async () => null }));
+    t.mock.method(MatchTicketModel, 'aggregate', async () => [otherTicket]);
     const game = new GameModel({
         _id: ids.game,
         white: { playerType: 'user', playerId: ids.owner },
@@ -271,9 +274,40 @@ test('finding a match notifies spectators publicly and only each player personal
 
     assert.equal((await gameService.findGame(ids.owner)).status, 'matched');
     for (const client of [owner, opponent, viewer]) await client.flush();
-    assert.deepEqual(owner.events(), [['match:found', ids.game]]);
-    assert.deepEqual(opponent.events(), [['match:found', ids.game]]);
+    const expected = [
+        ['match:found', ids.game],
+        ['matchmaking:status:update', { searching: false, eloRange: null, searchStartedAt: null }],
+    ];
+    assert.deepEqual(owner.events(), expected);
+    assert.deepEqual(opponent.events(), expected);
     assert.deepEqual(viewer.events(), [['player:active-game:update', ids.game]]);
+});
+
+test('queue subscribers receive aggregate counts on entry and after a search is cancelled', async t => {
+    fixture(t);
+    const owner = await openSocket(t, auth());
+    const anonymous = await openSocket(t);
+    let blitzCount = 2;
+    const aggregate = t.mock.method(MatchTicketModel, 'aggregate', async () => [{ _id: 'blitz', count: blitzCount }]);
+    t.mock.method(mongoose.connection, 'transaction', async (fn: any) => fn({}));
+    t.mock.method(UserModel, 'findByIdAndUpdate', async () => ({ _id: ids.owner }));
+    t.mock.method(MatchTicketModel, 'deleteMany', async () => ({ deletedCount: 1 }));
+
+    await anonymous.emit('matchmaking:counts:watch', null);
+    assert.equal(aggregate.mock.callCount(), 0);
+    await owner.emit('matchmaking:counts:watch', null);
+    await owner.waitForPacket(packet => packet.startsWith('42["matchmaking:counts:update"'));
+    assert.deepEqual(owner.events(), [['matchmaking:counts:update', { bullet: 0, blitz: 2, rapid: 0 }]]);
+
+    blitzCount = 1;
+    await gameService.cancelSearch(ids.owner);
+    await owner.waitForPacket(packet => packet === '42["matchmaking:counts:update",{"bullet":0,"blitz":1,"rapid":0}]');
+    await anonymous.flush();
+    assert.deepEqual(anonymous.events(), []);
+
+    await owner.emit('matchmaking:counts:unwatch', null);
+    await gameService.cancelSearch(ids.owner);
+    assert.equal(aggregate.mock.callCount(), 2);
 });
 
 test('unwatching a profile or leaving matchmaking does not remove personal status access', async t => {

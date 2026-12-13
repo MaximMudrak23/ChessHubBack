@@ -7,6 +7,7 @@ import { getPrivateUserDTO } from '../dtos/user.dto';
 import { getPrivateBotDTO } from '../dtos/bot.dto';
 import { botQueueService } from './botQueue.service';
 import { GameModel } from '../models/Game.model';
+import { publishMatchmakingCounts } from '../socket/socket';
 import { uploadAvatarToCloudinary } from '../utils/uploadAvatar';
 
 type EngineType = 'stockfish' | 'komodo' | 'dragon' | 'reckless';
@@ -21,6 +22,8 @@ class AdminService {
     async deleteUser(userID: string) {
         const existingUser = await UserModel.findByIdAndDelete(userID);
         if (!existingUser) throw new Error('USER NOT FOUND');
+        const { deletedCount } = await MatchTicketModel.deleteMany({ ownerType: 'user', ownerId: existingUser._id });
+        if (deletedCount > 0) void publishMatchmakingCounts();
         return true;
     }
 
@@ -87,12 +90,9 @@ class AdminService {
 
         if (activeGame) throw new Error('BOT HAS ACTIVE GAME');
 
-        await MatchTicketModel.deleteMany({
-            ownerType: 'bot',
-            ownerId: existingBot._id,
-        });
-
         await existingBot.deleteOne();
+        const { deletedCount } = await MatchTicketModel.deleteMany({ ownerType: 'bot', ownerId: existingBot._id });
+        if (deletedCount > 0) void publishMatchmakingCounts();
         return true;
     }
 
@@ -102,19 +102,10 @@ class AdminService {
         if (!existingBot) throw new Error('BOT NOT FOUND');
         if (existingBot.status === 'disabled') throw new Error('BOT ALREADY DISABLED');
 
-        if (existingBot.status === 'playing') {
-            existingBot.status = 'disabled';
-            await existingBot.save();
-            return getPrivateBotDTO(existingBot);
-        }
-
-        await MatchTicketModel.deleteMany({
-            ownerType: 'bot',
-            ownerId: existingBot._id,
-        });
-
         existingBot.status = 'disabled';
         await existingBot.save();
+        const { deletedCount } = await MatchTicketModel.deleteMany({ ownerType: 'bot', ownerId: existingBot._id });
+        if (deletedCount > 0) void publishMatchmakingCounts();
         return getPrivateBotDTO(existingBot);
     }
 

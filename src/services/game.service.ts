@@ -7,10 +7,13 @@ import { getSelfUserDTO } from "../dtos/user.dto";
 import { applyMoveToGameState } from "../chess/applyMoveToGameState";
 import type { Square, PromotionPiece, Side } from "../chess/types/chess.types";
 import { normalizePieces } from "../chess/lib/normalizePieces";
-import { getIO, getUserRoom } from "../socket/socket";
+import { getIO, getUserRoom, publishMatchmakingCounts } from "../socket/socket";
 import { getGameStatus } from "../chess/lib/applyMove/getGameStatus";
+import { advanceClock, serializeGame } from '../chess/gameClock';
+import { DEFAULT_GAME_MODE, GAME_MODES, getRatings, type GameMode } from '../chess/types/gameMode.types';
+import { gameClockService } from './gameClock.service';
 import { gameFinalizerService } from "./gameFinalizer.service";
-import { Types } from 'mongoose';
+import mongoose, { Types, type ClientSession } from 'mongoose';
 import { getGameHistoryDTO, type GameHistoryRecord } from '../dtos/gameHistory.dto';
 
 class GameService {
@@ -27,98 +30,76 @@ class GameService {
         throw new Error('NOT GAME PLAYER');
     }
 
-    private getEloRange(searchStartedAt: Date): number {
-        const seconds = (Date.now() - searchStartedAt.getTime()) / 1000;
-        if (seconds < 30) return 200;
-        if (seconds < 60) return 400;
-        if (seconds < 90) return 600;
-        if (seconds < 120) return 800;
-        return 1000;
+    private lockSearchUser(userID: string, session: ClientSession) {
+        // MatchmakingService.match writes the same document. A racing poll must
+        // retry the active-game check before it can recreate a consumed ticket.
+        return UserModel.findByIdAndUpdate(userID, { $inc: { __v: 1 } }, {
+            session, timestamps: false, projection: { ratings: 1 },
+        });
     }
 
-    async findGame(userID: string) {
-        const existingUser = await UserModel.findById(userID);
-        if (!existingUser) throw new Error('USER NOT FOUND');
+    async findGame(userID: string, mode: GameMode = DEFAULT_GAME_MODE) {
+        const search = await mongoose.connection.transaction(async session => {
+            const user = await this.lockSearchUser(userID, session);
+            if (!user) throw new Error('USER NOT FOUND');
 
-        const activeGame = await GameModel.findOne({
-            status: 'active',
-            $or: [
-                { 'white.playerId': existingUser._id },
-                { 'black.playerId': existingUser._id },
-            ],
+            const filter = { ownerType: 'user', ownerId: user._id, status: 'searching' } as const;
+            const game = await this.getActiveGame(userID, session);
+            if (game) {
+                const { deletedCount } = await MatchTicketModel.deleteMany(filter, { session });
+                return { status: 'in_game' as const, game, queueChanged: deletedCount > 0 };
+            }
+
+            const existing = await MatchTicketModel.findOne({ ...filter, mode: { $in: GAME_MODES } }).session(session);
+            if (existing) return { status: 'searching' as const, ticket: existing, queueChanged: false };
+
+            await MatchTicketModel.deleteMany({ ...filter, mode: null }, { session });
+            const ticket = await MatchTicketModel.findOneAndUpdate(
+                { ...filter, mode },
+                { $setOnInsert: { elo: getRatings(user.ratings)[mode], searchStartedAt: new Date() } },
+                { upsert: true, returnDocument: 'after', session },
+            );
+            return { status: 'searching' as const, ticket, queueChanged: true };
         });
+        if (search.queueChanged) void publishMatchmakingCounts();
+        if (search.status === 'in_game') return { status: search.status, game: search.game };
 
-        if (activeGame) {
-            return { status: 'in_game' as const, game: activeGame };
+        const { ticket } = search;
+        const now = Date.now();
+        const eloRange = matchmakingService.getEloRange(ticket.searchStartedAt, now);
+        const opponentTicket = await matchmakingService.findOpponent(ticket, now);
+
+        if (opponentTicket) {
+            const game = await matchmakingService.match(ticket._id, opponentTicket._id);
+            if (game) return { status: 'matched' as const, game };
         }
 
-        let ticket = await MatchTicketModel.findOne({
-            ownerType: 'user',
-            ownerId: existingUser._id,
-            status: 'searching',
-        });
-
-        if (!ticket) {
-            ticket = await MatchTicketModel.create({
-                ownerType: 'user',
-                ownerId: existingUser._id,
-                elo: existingUser.elo,
-            });
-        }
-
-        const eloRange = this.getEloRange(ticket.searchStartedAt);
-
-        const opponentTicket = await MatchTicketModel.findOne({
-            _id: { $ne: ticket._id },
-            ownerId: { $ne: existingUser._id },
-            status: 'searching',
-            elo: {
-                $gte: existingUser.elo - eloRange,
-                $lte: existingUser.elo + eloRange,
-            },
-        }).sort({ createdAt: 1 });
-
-        if (!opponentTicket) {
+        // A bot or another user may have consumed this ticket during the lookup.
+        if (await MatchTicketModel.exists({ _id: ticket._id, status: 'searching' })) {
             getIO()
-                .to(getUserRoom(String(existingUser._id)))
+                .to(getUserRoom(String(ticket.ownerId)))
                 .emit('matchmaking:status:update', {
                     searching: true,
                     eloRange,
                     searchStartedAt: ticket.searchStartedAt,
+                    mode: ticket.mode,
                 });
-
-            return { status: 'searching' as const, eloRange };
+        } else {
+            const game = await this.getActiveGame(userID);
+            if (game) return { status: 'in_game' as const, game };
         }
-
-        const game = await matchmakingService.match(ticket._id, opponentTicket._id);
-        if (game) return { status: 'matched' as const, game };
-        const concurrentGame = await GameModel.findOne({
-            status: 'active',
-            $or: [
-                { 'white.playerType': 'user', 'white.playerId': existingUser._id },
-                { 'black.playerType': 'user', 'black.playerId': existingUser._id },
-            ],
-        });
-        return concurrentGame
-            ? { status: 'in_game' as const, game: concurrentGame }
-            : { status: 'searching' as const, eloRange };
+        return { status: 'searching' as const, eloRange, mode: ticket.mode, searchStartedAt: ticket.searchStartedAt };
     }
 
     async cancelSearch(userID: string) {
-        await MatchTicketModel.deleteOne({
-            ownerType: 'user',
-            ownerId: userID,
-            status: 'searching',
+        const { deletedCount } = await mongoose.connection.transaction(async session => {
+            await this.lockSearchUser(userID, session);
+            return MatchTicketModel.deleteMany({
+                ownerType: 'user', ownerId: userID, status: 'searching',
+            }, { session });
         });
-
-        getIO()
-            .to(getUserRoom(String(userID)))
-            .emit('matchmaking:status:update', {
-                searching: false,
-                eloRange: null,
-                searchStartedAt: null,
-            });
-
+        if (deletedCount > 0) void publishMatchmakingCounts();
+        matchmakingService.emitSearchStopped(userID);
         return true;
     }
 
@@ -127,11 +108,12 @@ class GameService {
         gameId: string,
         finishedReason: string
     ) {
+        const receivedAt = Date.now();
         const existingGame = await GameModel.findById(gameId);
         if (!existingGame) throw new Error('GAME NOT FOUND');
 
         const userSide = this.getUserSide(existingGame, userID);
-        if (existingGame.status === 'finished') {
+        if (existingGame.status === 'finished' || await gameClockService.expireIfDue(existingGame, receivedAt)) {
             const user = await UserModel.findById(userID);
             return { game: existingGame, user: user ? getSelfUserDTO(user) : null };
         }
@@ -241,14 +223,14 @@ class GameService {
         };
     }
 
-    async getActiveGame(userID: string) {
+    async getActiveGame(userID: string, session?: ClientSession) {
         const activeGame = await GameModel.findOne({
             status: 'active',
             $or: [
                 { 'white.playerType': 'user', 'white.playerId': userID },
                 { 'black.playerType': 'user', 'black.playerId': userID },
             ],
-        });
+        }, null, { session });
 
         return activeGame;
     }
@@ -260,10 +242,14 @@ class GameService {
         targetSquare: Square,
         promotion?: PromotionPiece
     ) {
+        const receivedAt = Date.now();
         const existingGame = await GameModel.findById(gameId);
         if (!existingGame) throw new Error('GAME NOT FOUND');
         const userSide = this.getUserSide(existingGame, userID);
         if (existingGame.status !== 'active') throw new Error('GAME NOT ACTIVE');
+        if (await gameClockService.expireIfDue(existingGame, receivedAt)) {
+            return { game: serializeGame(existingGame), gameStatus: 'timeout' as const };
+        }
         if (existingGame.currentTurn !== userSide) throw new Error('NOT YOUR TURN');
 
         const pieces = normalizePieces(existingGame.pieces);
@@ -283,6 +269,9 @@ class GameService {
 
         if (!result) throw new Error('ILLEGAL MOVE');
 
+        if (existingGame.clock && result.gameStatus === 'playing') {
+            existingGame.set('clock', advanceClock(existingGame.clock, userSide, receivedAt));
+        }
         existingGame.pieces = result.pieces as any;
         existingGame.currentTurn = result.currentTurn;
         existingGame.moves = result.moves as any;
@@ -308,18 +297,9 @@ class GameService {
             await existingGame.save();
         }
 
-        getIO().to(existingGame._id.toString()).emit('game:update', {
-            ...existingGame.toObject(),
-            moveMeta: result.moveMeta,
-        });
-
-        return {
-            game: {
-                ...existingGame.toObject(),
-                moveMeta: result.moveMeta,
-            },
-            gameStatus: result.gameStatus,
-        };
+        const game = { ...serializeGame(existingGame), moveMeta: result.moveMeta };
+        getIO().to(existingGame._id.toString()).emit('game:update', game);
+        return { game, gameStatus: result.gameStatus };
     }
 
     async findGameForBot(botID: string) {
@@ -331,25 +311,12 @@ class GameService {
             ownerType: 'bot',
             ownerId: bot._id,
             status: 'searching',
+            mode: { $in: GAME_MODES },
         });
-
         if (!ticket) return null;
 
-        const eloRange = this.getEloRange(ticket.searchStartedAt);
-
-        const opponentTicket = await MatchTicketModel.findOne({
-            _id: { $ne: ticket._id },
-            ownerId: { $ne: bot._id },
-            status: 'searching',
-            elo: {
-                $gte: bot.elo - eloRange,
-                $lte: bot.elo + eloRange,
-            },
-        }).sort({ createdAt: 1 });
-
-        if (!opponentTicket) return null;
-
-        return matchmakingService.match(ticket._id, opponentTicket._id);
+        const opponent = await matchmakingService.findOpponent(ticket);
+        return opponent ? matchmakingService.match(ticket._id, opponent._id) : null;
     }
 
     async getSearchStatus(userID: string) {
@@ -357,9 +324,10 @@ class GameService {
             ownerType: 'user',
             ownerId: userID,
             status: 'searching',
+            mode: { $in: GAME_MODES },
         });
 
-        if (!ticket) {
+        if (!ticket || await this.getActiveGame(userID)) {
             return {
                 searching: false,
                 eloRange: null,
@@ -368,8 +336,9 @@ class GameService {
 
         return {
             searching: true,
-            eloRange: this.getEloRange(ticket.searchStartedAt),
+            eloRange: matchmakingService.getEloRange(ticket.searchStartedAt),
             searchStartedAt: ticket.searchStartedAt,
+            mode: ticket.mode,
         };
     }
 }

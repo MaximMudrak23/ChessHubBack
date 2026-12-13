@@ -2,6 +2,11 @@ import { Server } from 'socket.io';
 import type { Server as HttpServer } from 'node:http';
 import jwt from 'jsonwebtoken';
 import { UserModel } from '../models/User.model';
+import { getMatchmakingCounts } from '../services/matchmakingCounts';
+
+const matchmakingCountsRoom = 'matchmaking:counts';
+let publishingCounts = false;
+let countsChanged = false;
 
 let io: Server | null = null;
 
@@ -98,6 +103,13 @@ export function initSocket(server: HttpServer) {
             });
         }
 
+        socket.on('matchmaking:counts:watch', async () => {
+            if (!userId || socket.rooms.has(matchmakingCountsRoom)) return;
+            await socket.join(matchmakingCountsRoom);
+            void publishMatchmakingCounts();
+        });
+        socket.on('matchmaking:counts:unwatch', () => socket.leave(matchmakingCountsRoom));
+
         handleRoomEvent('game:join', id => id, 'join');
         handleRoomEvent('game:leave', id => id, 'leave');
         handleRoomEvent('player:watch', getPlayerRoom, 'join');
@@ -107,6 +119,27 @@ export function initSocket(server: HttpServer) {
     });
 
     return io;
+}
+
+export async function publishMatchmakingCounts() {
+    const server = io;
+    if (!server?.sockets.adapter.rooms.has(matchmakingCountsRoom)) return;
+
+    countsChanged = true;
+    if (publishingCounts) return;
+    publishingCounts = true;
+
+    try {
+        do {
+            countsChanged = false;
+            const counts = await getMatchmakingCounts();
+            server.to(matchmakingCountsRoom).emit('matchmaking:counts:update', counts);
+        } while (countsChanged && server.sockets.adapter.rooms.has(matchmakingCountsRoom));
+    } catch (error) {
+        console.error('MATCHMAKING COUNTS ERROR:', error);
+    } finally {
+        publishingCounts = false;
+    }
 }
 
 export function getIO() {

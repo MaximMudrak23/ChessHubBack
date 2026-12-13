@@ -1,5 +1,6 @@
 import { isValidSkillLevel } from '../engines/engineConfig';
 import mongoose from 'mongoose';
+import { GAME_MODES } from '../chess/types/gameMode.types';
 
 const gamePlayerSchema = new mongoose.Schema({
     playerType: {
@@ -66,12 +67,20 @@ const lastMoveSchema = new mongoose.Schema({
     to: String,
 }, { _id: false });
 
+const clockSchema = new mongoose.Schema({
+    whiteMs: { type: Number, required: true },
+    blackMs: { type: Number, required: true },
+    deadlineAt: { type: Date, required: true },
+}, { _id: false });
+
 const gameSchema = new mongoose.Schema({
     // Internal scheduler state is excluded from API reads and socket payloads.
     botLeaseToken: { type: String, select: false },
     botLeaseUntil: { type: Date, select: false },
     botRetryAt: { type: Date, select: false },
     botAttempts: { type: Number, select: false },
+    mode: { type: String, enum: GAME_MODES },
+    clock: { type: clockSchema },
     white: {
         type: gamePlayerSchema,
         required: true,
@@ -145,8 +154,11 @@ const gameSchema = new mongoose.Schema({
 });
 
 gameSchema.index({ status: 1, botRetryAt: 1, updatedAt: 1 });
+gameSchema.index({ status: 1, 'clock.deadlineAt': 1 });
 
 gameSchema.index({ 'white.playerId': 1, 'white.playerType': 1, status: 1 });
 gameSchema.index({ 'black.playerId': 1, 'black.playerType': 1, status: 1 });
 
 export const GameModel = mongoose.model('Game', gameSchema);
+
+export type GameDocument = InstanceType<typeof GameModel>;

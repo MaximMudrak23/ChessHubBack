@@ -1,9 +1,10 @@
+import type { MatchTicketModel } from '../models/MatchTicket.model';
 import type { ClientSession } from 'mongoose';
 import { UserModel } from "../models/User.model";
 import { BotModel } from "../models/Bot.model";
 import { getPlayerIconsDTO } from "../dtos/player.dto";
 
-export async function getPlayerFromTicket(ticket: any, session: ClientSession | null = null) {
+export async function getPlayerFromTicket(ticket: InstanceType<typeof MatchTicketModel>, session: ClientSession | null = null) {
     const entity = ticket.ownerType === 'user'
         ? await UserModel.findById(ticket.ownerId).session(session)
         : await BotModel.findById(ticket.ownerId).session(session);
@@ -14,7 +15,7 @@ export async function getPlayerFromTicket(ticket: any, session: ClientSession | 
         playerType: ticket.ownerType as 'user' | 'bot',
         playerId: entity._id,
         name: entity.name,
-        elo: entity.elo,
+        elo: ticket.elo,
         avatarURL: entity.avatarURL,
         avatarFrameURL: entity.avatarFrameURL,
         userIcons: getPlayerIconsDTO(entity),
