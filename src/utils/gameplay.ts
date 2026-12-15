@@ -7,6 +7,14 @@ export const ANNOTATION_STYLES = [DEFAULT_ANNOTATION_STYLE, 'lichess'] as const;
 export const DEFAULT_SQUARE_HOVER_MODE = 'always';
 export const SQUARE_HOVER_MODES = [DEFAULT_SQUARE_HOVER_MODE, 'while-dragging', 'off'] as const;
 
+export const DEFAULT_PREMOVE_MODE = 'single';
+export const PREMOVE_MODES = ['off', DEFAULT_PREMOVE_MODE, 'unlimited'] as const;
+type PremoveMode = (typeof PREMOVE_MODES)[number];
+
+export function isPremoveMode(value: unknown): value is PremoveMode {
+    return PREMOVE_MODES.some(mode => mode === value);
+}
+
 type PieceDisplayMode = (typeof PIECE_DISPLAY_MODES)[number];
 type AnnotationClearMode = (typeof ANNOTATION_CLEAR_MODES)[number];
 type AnnotationStyle = (typeof ANNOTATION_STYLES)[number];
@@ -17,6 +25,7 @@ export interface GameplaySettings {
     annotationClearMode: AnnotationClearMode;
     annotationStyle: AnnotationStyle;
     squareHoverMode: SquareHoverMode;
+    premoveMode: PremoveMode;
 }
 
 export function isPieceDisplayMode(value: unknown): value is PieceDisplayMode {

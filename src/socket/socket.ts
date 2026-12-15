@@ -2,6 +2,7 @@ import { Server } from 'socket.io';
 import type { Server as HttpServer } from 'node:http';
 import jwt from 'jsonwebtoken';
 import { UserModel } from '../models/User.model';
+import { cancelPremoves, setPremoves } from '../services/premove.service';
 import { getMatchmakingCounts } from '../services/matchmakingCounts';
 
 const matchmakingCountsRoom = 'matchmaking:counts';
@@ -64,6 +65,7 @@ export function initSocket(server: HttpServer) {
 
         socket.on('disconnect', () => {
             clearTimeout(expiryTimer);
+            if (userId) cancelPremoves(userId, socket.id);
             console.log('SOCKET DISCONNECTED:', socket.id);
         });
 
@@ -109,6 +111,18 @@ export function initSocket(server: HttpServer) {
             void publishMatchmakingCounts();
         });
         socket.on('matchmaking:counts:unwatch', () => socket.leave(matchmakingCountsRoom));
+
+        socket.on('game:premoves', async (data, acknowledge) => {
+            const gameId = parseId(data?.gameId);
+            const allowed = userId && gameId && socket.rooms.has(gameId) &&
+                (expiresAt === undefined || expiresAt > Date.now());
+            const accepted = allowed && await setPremoves(userId, socket.id, gameId, data.version, data.moves);
+            if (typeof acknowledge === 'function') acknowledge(Boolean(accepted));
+        });
+        socket.on('game:leave', value => {
+            const gameId = parseId(value);
+            if (userId && gameId) cancelPremoves(userId, socket.id, gameId);
+        });
 
         handleRoomEvent('game:join', id => id, 'join');
         handleRoomEvent('game:leave', id => id, 'leave');

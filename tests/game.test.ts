@@ -12,6 +12,7 @@ import { MatchTicketModel } from '../src/models/MatchTicket.model';
 import { UserModel } from '../src/models/User.model';
 import { BotModel } from '../src/models/Bot.model';
 import { initialPieces } from '../src/chess/initialPieces';
+import { setPremoves, cancelPremoves } from '../src/services/premove.service';
 import { gameService } from '../src/services/game.service';
 import { botService } from '../src/services/bot.service';
 import { botQueueService } from '../src/services/botQueue.service';
@@ -63,7 +64,7 @@ function fixture(t: TestContext, overrides: Record<string, unknown> = {}) {
     const save = t.mock.method(game, 'save', async () => game);
     const find = t.mock.method(GameModel, 'findById', async () => game);
     const elo = t.mock.method(UserModel, 'findByIdAndUpdate', async () => null);
-    t.mock.method(UserModel, 'findById', async () => null);
+    const findUser = t.mock.method(UserModel, 'findById', async () => null);
     const broadcast = t.mock.fn();
     const emit = t.mock.method(io, 'to', () => ({ emit: broadcast }));
     const botTurn = t.mock.method(botService, 'makeBotMove');
@@ -78,7 +79,7 @@ function fixture(t: TestContext, overrides: Record<string, unknown> = {}) {
         }) };
     });
     t.mock.method(console, 'log', () => {});
-    return { game, save, find, findAndUpdate, elo, emit, broadcast, botTurn };
+    return { game, save, find, findUser, findAndUpdate, elo, emit, broadcast, botTurn };
 }
 
 async function request(path: string, body?: unknown, userId?: string) {
@@ -682,4 +683,104 @@ test('find game accepts only the three presets and defaults to rapid', async t =
         assert.equal((await request('/find', payload, ids.white)).status, 200);
         assert.deepEqual(find.mock.calls.at(-1)?.arguments, [ids.white, mode]);
     }
+});
+
+function premoveFixture(t: TestContext, overrides: Record<string, unknown> = {}) {
+    const { game, findUser, save } = fixture(t, {
+        clock: { whiteMs: 30000, blackMs: 10000, deadlineAt: new Date(Date.now() + 30000) },
+        ...overrides,
+    });
+    save.mock.mockImplementation(async () => { game.__v++; return game; });
+    findUser.mock.mockImplementation(async () => ({ premoveMode: 'unlimited' }));
+    t.after(() => cancelPremoves(ids.black));
+    return {
+        game,
+        queue: (moves: unknown[]) => setPremoves(ids.black, 'session', ids.game, game.__v, moves),
+    };
+}
+
+test('a bot move and private reply are committed together with a 100 ms charge', async t => {
+    const { game, queue } = premoveFixture(t, {
+        white: { playerType: 'bot', playerId: ids.white, engine: 'stockfish' },
+    });
+    t.mock.method(StockfishEngine.prototype, 'getBestMove', async () => 'e2e4');
+    assert.ok(await queue([{ pieceID: 'bp5', from: 'e7', targetSquare: 'e5' }]));
+    const result = await botService.makeBotMove(ids.game);
+    assert.equal(result?.gameStatus, 'playing');
+    assert.equal(game.currentTurn, 'white');
+    assert.equal(game.__v, 1);
+    assert.equal(game.clock?.blackMs, 9900);
+    assert.deepEqual(game.moves, [{ whiteMove: 'e4', blackMove: 'e5' }]);
+});
+
+test('the first impossible premove drops the rest, preserving played moves and clock', async t => {
+    const { game, queue } = premoveFixture(t);
+    assert.ok(await queue([
+        { pieceID: 'bp5', from: 'e7', targetSquare: 'e5' },
+        { pieceID: 'bp5', from: 'e5', targetSquare: 'd4' },
+        { pieceID: 'bn1', from: 'b8', targetSquare: 'c6' },
+    ]));
+    await gameService.makeMove(ids.white, ids.game, 'wp5', 'e4');
+    await gameService.makeMove(ids.white, ids.game, 'wn2', 'f3');
+    assert.equal(game.currentTurn, 'black');
+    assert.equal(game.clock?.blackMs, 9900);
+    assert.equal(game.positionHistory.length, 3);
+    await gameService.makeMove(ids.black, ids.game, 'bn2', 'f6');
+    await gameService.makeMove(ids.white, ids.game, 'wp4', 'd4');
+    assert.equal(game.currentTurn, 'black');
+    assert.equal(game.positionHistory.length, 5);
+});
+
+test('a legal premove is skipped when only 100 ms remain', async t => {
+    const { game, queue } = premoveFixture(t, {
+        clock: { whiteMs: 30000, blackMs: 100, deadlineAt: new Date(Date.now() + 30000) },
+    });
+    assert.ok(await queue([{ pieceID: 'bp5', from: 'e7', targetSquare: 'e5' }]));
+    await gameService.makeMove(ids.white, ids.game, 'wp5', 'e4');
+    assert.equal(game.currentTurn, 'black');
+    assert.equal(game.positionHistory.length, 1);
+});
+
+const kings = [{ id: 'wk1', piece: 'wk', square: 'e1' }, { id: 'bk1', piece: 'bk', square: 'e8' }];
+test('a queued diagonal pawn capture can become en passant', async t => {
+    const { game, queue } = premoveFixture(t, { pieces: [
+        ...kings, { id: 'wp5', piece: 'wp', square: 'e2' }, { id: 'bp4', piece: 'bp', square: 'd4' },
+    ] });
+    assert.ok(await queue([{ pieceID: 'bp4', from: 'd4', targetSquare: 'e3' }]));
+    await gameService.makeMove(ids.white, ids.game, 'wp5', 'e4');
+    assert.equal(game.pieces.find(p => p.id === 'bp4')?.square, 'e3');
+    assert.equal(game.pieces.some(p => p.id === 'wp5'), false);
+});
+
+test('a queued castle moves both king and rook, unless the reply gives check', async t => {
+    for (const check of [false, true]) await t.test(check ? 'in check' : 'safe', async t => {
+        const { game, queue } = premoveFixture(t, { pieces: [
+            ...kings, { id: 'br2', piece: 'br', square: 'h8' }, { id: 'wr1', piece: 'wr', square: 'a2' },
+        ] });
+        assert.ok(await queue([{ pieceID: 'bk1', from: 'e8', targetSquare: 'g8' }]));
+        await gameService.makeMove(ids.white, ids.game, 'wr1', check ? 'e2' : 'a3');
+        assert.equal(game.pieces.find(p => p.id === 'bk1')?.square, check ? 'e8' : 'g8');
+        assert.equal(game.pieces.find(p => p.id === 'br2')?.square, check ? 'h8' : 'f8');
+    });
+});
+
+test('a premove promotes to the selected piece', async t => {
+    const { game, queue } = premoveFixture(t, { pieces: [
+        ...kings, { id: 'bp1', piece: 'bp', square: 'a2' }, { id: 'wp5', piece: 'wp', square: 'e2' },
+    ] });
+    assert.ok(await queue([{ pieceID: 'bp1', from: 'a2', targetSquare: 'a1', promotion: 'n' }]));
+    await gameService.makeMove(ids.white, ids.game, 'wp5', 'e4');
+    assert.equal(game.pieces.find(p => p.square === 'a1')?.piece, 'bn');
+});
+
+test('extending the queue across a committed reply does not replay the head or lose the tail', async t => {
+    const { game, queue } = premoveFixture(t);
+    const first = { pieceID: 'bp5', from: 'e7', targetSquare: 'e5' };
+    const second = { pieceID: 'bn1', from: 'b8', targetSquare: 'c6' };
+    assert.ok(await queue([first]));
+    await gameService.makeMove(ids.white, ids.game, 'wp5', 'e4');
+    assert.ok(await setPremoves(ids.black, 'session', ids.game, 0, [first, second]));
+    await gameService.makeMove(ids.white, ids.game, 'wn2', 'f3');
+    assert.equal(game.moves[1].blackMove, 'Nc6');
+    assert.equal(game.clock?.blackMs, 9800);
 });

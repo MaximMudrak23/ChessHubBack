@@ -7,6 +7,7 @@ import {
     isAnnotationStyle,
     isPieceDisplayMode,
     isSquareHoverMode,
+    isPremoveMode,
     type GameplaySettings,
 } from '../utils/gameplay';
 
@@ -15,11 +16,12 @@ export async function updateGameplay(req: AuthRequest, res: Response) {
         const existingUserID = req.userId;
         if (!existingUserID) return res.status(401).json({ message: 'Unauthorized' });
 
-        const { pieceDisplayMode, annotationClearMode, annotationStyle, squareHoverMode } = req.body ?? {};
+        const { pieceDisplayMode, annotationClearMode, annotationStyle, squareHoverMode, premoveMode } = req.body ?? {};
         if (
             pieceDisplayMode === undefined &&
             annotationClearMode === undefined &&
             annotationStyle === undefined &&
+            premoveMode === undefined &&
             squareHoverMode === undefined
         ) {
             return res.status(400).json({ message: 'At least one gameplay setting is required' });
@@ -43,6 +45,12 @@ export async function updateGameplay(req: AuthRequest, res: Response) {
                 return res.status(400).json({ message: 'annotationStyle must be chess-com or lichess' });
             }
             settings.annotationStyle = annotationStyle;
+        }
+        if (premoveMode !== undefined) {
+            if (!isPremoveMode(premoveMode)) {
+                return res.status(400).json({ message: 'premoveMode must be off, single or unlimited' });
+            }
+            settings.premoveMode = premoveMode;
         }
         if (squareHoverMode !== undefined) {
             if (!isSquareHoverMode(squareHoverMode)) {

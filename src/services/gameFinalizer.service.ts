@@ -4,6 +4,7 @@ import mongoose, { type ClientSession } from 'mongoose';
 import { UserModel } from '../models/User.model';
 import { BotModel } from '../models/Bot.model';
 import { MatchTicketModel } from '../models/MatchTicket.model';
+import { cancelPremoves } from './premove.service';
 import { botQueueService } from './botQueue.service';
 import { getIO, getPlayerRoom, getUserRoom, publishMatchmakingCounts } from '../socket/socket';
 
@@ -109,6 +110,9 @@ class GameFinalizerService {
         if (deletedCount > 0) void publishMatchmakingCounts();
         for (const user of updatedUsers) {
             getIO().to(getUserRoom(user.id)).emit('user:ratings:update', user.ratings);
+        }
+        for (const player of [game.white, game.black]) {
+            cancelPremoves(String(player.playerId), undefined, String(game._id));
         }
         this.emitActiveGameCleared(game);
         for (const botId of released) botQueueService.scheduleBotSearch(botId);

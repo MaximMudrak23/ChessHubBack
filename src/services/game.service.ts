@@ -9,7 +9,8 @@ import type { LastMove, Square, PromotionPiece, Side } from "../chess/types/ches
 import { normalizePieces } from "../chess/lib/normalizePieces";
 import { getIO, getUserRoom, publishMatchmakingCounts } from "../socket/socket";
 import { getGameStatus } from "../chess/lib/applyMove/getGameStatus";
-import { advanceClock, serializeGame } from '../chess/gameClock';
+import { resolvePremove } from './premove.service';
+import { serializeGame } from '../chess/gameClock';
 import { DEFAULT_GAME_MODE, GAME_MODES, getRatings, type GameMode } from '../chess/types/gameMode.types';
 import { gameClockService } from './gameClock.service';
 import { gameFinalizerService } from "./gameFinalizer.service";
@@ -255,7 +256,7 @@ class GameService {
 
         const pieces = normalizePieces(existingGame.pieces);
 
-        const result = applyMoveToGameState({
+        const moveResult = applyMoveToGameState({
             pieces,
             currentTurn: existingGame.currentTurn as any,
             moves: existingGame.moves as any,
@@ -268,11 +269,10 @@ class GameService {
             promotion,
         });
 
-        if (!result) throw new Error('ILLEGAL MOVE');
+        if (!moveResult) throw new Error('ILLEGAL MOVE');
 
-        if (existingGame.clock && result.gameStatus === 'playing') {
-            existingGame.set('clock', advanceClock(existingGame.clock, userSide, receivedAt));
-        }
+        const { result, clock, commit } = await resolvePremove(existingGame, moveResult, receivedAt);
+        if (clock && result.gameStatus === 'playing') existingGame.set('clock', clock);
         existingGame.pieces = result.pieces as any;
         existingGame.currentTurn = result.currentTurn;
         existingGame.moves = result.moves as any;
@@ -298,6 +298,7 @@ class GameService {
             await existingGame.save();
         }
 
+        commit();
         const game = { ...serializeGame(existingGame), moveMeta: result.moveMeta };
         getIO().to(existingGame._id.toString()).emit('game:update', game);
         return { game, gameStatus: result.gameStatus };

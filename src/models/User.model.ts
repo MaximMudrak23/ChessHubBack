@@ -10,6 +10,8 @@ import {
     DEFAULT_SQUARE_HOVER_MODE,
     PIECE_DISPLAY_MODES,
     SQUARE_HOVER_MODES,
+    DEFAULT_PREMOVE_MODE,
+    PREMOVE_MODES,
 } from '../utils/gameplay';
 
 const userIconSchema = new mongoose.Schema({
@@ -173,6 +175,13 @@ const userSchema = new mongoose.Schema({
         default: DEFAULT_ANNOTATION_STYLE,
     },
 
+    premoveMode: {
+        type: String,
+        enum: PREMOVE_MODES,
+        required: true,
+        default: DEFAULT_PREMOVE_MODE,
+    },
+
     squareHoverMode: {
         type: String,
         enum: SQUARE_HOVER_MODES,
@@ -181,6 +190,11 @@ const userSchema = new mongoose.Schema({
     },
 }, {
     timestamps: true,
+});
+
+// Existing accounts may still use the old name for queued premoves.
+userSchema.pre('init', function (data) {
+    if (data.premoveMode === 'multiple') data.premoveMode = 'unlimited';
 });
 
 userSchema.pre('validate', function () {

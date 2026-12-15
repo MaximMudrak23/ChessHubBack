@@ -444,3 +444,65 @@ test('expired sessions are disconnected and lose both personal rooms', async t =
     const reconnected = await openSocket(t, credentials);
     assert.equal(reconnected.handshake, '44{"message":"Unauthorized"}');
 });
+
+test('only the waiting player may queue moves, with no public preview or extra clock delay', async t => {
+    fixture(t);
+    const game = new GameModel({
+        _id: ids.game, __v: 0, pieces: initialPieces,
+        white: { playerType: 'user', playerId: ids.owner },
+        black: { playerType: 'user', playerId: ids.opponent },
+        clock: { whiteMs: 20000, blackMs: 10000, deadlineAt: new Date(Date.now() + 20000) },
+    });
+    t.mock.method(GameModel, 'findById', async () => game);
+    t.mock.method(game, 'save', async () => { game.__v++; return game; });
+    let mode = 'single';
+    t.mock.method(UserModel, 'findById', async () => ({ premoveMode: mode }));
+    const white = await openSocket(t, auth());
+    const black = await openSocket(t, auth(ids.opponent));
+    const spectator = await openSocket(t, auth(ids.viewer));
+    const guest = await openSocket(t);
+    let seq = 0;
+    const e5 = { pieceID: 'bp5', from: 'e7', targetSquare: 'e5' };
+    const nc6 = { pieceID: 'bn1', from: 'b8', targetSquare: 'c6' };
+    async function queue(client: typeof black, moves: unknown[], version = 0) {
+        const id = ++seq;
+        client.client.send(`42${id}${JSON.stringify(['game:premoves', { gameId: ids.game, version, moves }])}`);
+        const response = await client.waitForPacket(packet => packet.startsWith(`43${id}[`));
+        return JSON.parse(response.slice(2 + String(id).length))[0];
+    }
+    assert.equal(await queue(black, [e5]), false);
+    for (const client of [white, black, spectator, guest]) await client.emit('game:join', ids.game);
+    for (const client of [white, spectator, guest]) assert.equal(await queue(client, [e5]), false);
+    assert.equal(await queue(black, [e5], 1), false);
+    assert.equal(await queue(black, [{ ...e5, promotion: 'k' }]), false);
+    assert.equal(await queue(black, [{ ...e5, targetSquare: 'e9' }]), false);
+    assert.equal(await queue(black, [{ pieceID: 'wp5', from: 'e2', targetSquare: 'e4' }]), false);
+    assert.equal(await queue(black, [e5, nc6]), false);
+    mode = 'off';
+    assert.equal(await queue(black, [e5]), false);
+    mode = 'unlimited';
+    assert.equal(await queue(black, [e5, nc6]), true);
+    for (const client of [white, spectator, guest]) {
+        await client.flush();
+        assert.deepEqual(client.events(), []);
+    }
+    const first = await gameService.makeMove(ids.owner, ids.game, 'wp5', 'e4');
+    assert.deepEqual(first.game.moves, [{ whiteMove: 'e4', blackMove: 'e5' }]);
+    assert.equal(game.currentTurn, 'white');
+    assert.equal(game.clock?.blackMs, 9900);
+    assert.equal(game.positionHistory.length, 2);
+    for (const client of [white, spectator, guest]) {
+        await client.flush();
+        assert.equal(client.events().length, 1);
+        assert.doesNotMatch(JSON.stringify(client.events()), /premoves|targetSquare|Nc6/);
+    }
+    const next = await gameService.makeMove(ids.owner, ids.game, 'wn2', 'f3');
+    assert.equal(next.game.moves[1].blackMove, 'Nc6');
+    assert.equal(game.clock?.blackMs, 9800);
+    assert.equal(game.positionHistory.length, 4);
+    assert.equal(await queue(black, [{ pieceID: 'bp4', from: 'd7', targetSquare: 'd5' }], 2), true);
+    assert.equal(await queue(black, [], 2), true);
+    await gameService.makeMove(ids.owner, ids.game, 'wp4', 'd4');
+    assert.equal(game.currentTurn, 'black');
+    assert.equal(game.positionHistory.length, 5);
+});

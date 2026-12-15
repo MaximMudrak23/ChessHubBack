@@ -5,6 +5,7 @@ import {
     DEFAULT_ANNOTATION_STYLE,
     DEFAULT_PIECE_DISPLAY_MODE,
     DEFAULT_SQUARE_HOVER_MODE,
+    DEFAULT_PREMOVE_MODE,
 } from '../utils/gameplay';
 
 export function getPublicUserDTO(user: any) {
@@ -71,6 +72,7 @@ export function getSelfUserDTO(user: any) {
         pieceDisplayMode: user.pieceDisplayMode ?? DEFAULT_PIECE_DISPLAY_MODE,
         annotationClearMode: user.annotationClearMode ?? DEFAULT_ANNOTATION_CLEAR_MODE,
         annotationStyle: user.annotationStyle ?? DEFAULT_ANNOTATION_STYLE,
+        premoveMode: user.premoveMode ?? DEFAULT_PREMOVE_MODE,
         squareHoverMode: user.squareHoverMode ?? DEFAULT_SQUARE_HOVER_MODE,
     };
 }

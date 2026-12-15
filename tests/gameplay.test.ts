@@ -63,8 +63,9 @@ test('new users receive gameplay defaults and the model rejects unsupported mode
     assert.equal(user.pieceDisplayMode, 'missing-pieces');
     assert.equal(user.annotationClearMode, 'outside-click');
     assert.equal(user.annotationStyle, 'chess-com');
+    assert.equal(user.premoveMode, 'single');
     assert.equal(user.squareHoverMode, 'always');
-    for (const field of ['pieceDisplayMode', 'annotationClearMode', 'annotationStyle', 'squareHoverMode'] as const) {
+    for (const field of ['pieceDisplayMode', 'annotationClearMode', 'annotationStyle', 'squareHoverMode', 'premoveMode'] as const) {
         await assert.rejects(new UserModel({ ...account, [field]: 'invalid' }).validate(), {
             name: 'ValidationError',
             message: new RegExp(field),
@@ -98,6 +99,7 @@ test('a legacy account gets defaults and can update gameplay settings independen
         assert.equal(result.body.user.pieceDisplayMode, 'missing-pieces');
         assert.equal(result.body.user.annotationClearMode, 'outside-click');
         assert.equal(result.body.user.annotationStyle, 'chess-com');
+        assert.equal(result.body.user.premoveMode, 'single');
         assert.equal(result.body.user.squareHoverMode, 'always');
     }
 
@@ -106,6 +108,9 @@ test('a legacy account gets defaults and can update gameplay settings independen
         { annotationClearMode: 'clicks-and-moves' },
         { annotationStyle: 'lichess' },
         { squareHoverMode: 'while-dragging' },
+        { premoveMode: 'off' },
+        { premoveMode: 'single' },
+        { premoveMode: 'unlimited' },
         { pieceDisplayMode: 'missing-pieces' },
         { annotationStyle: 'chess-com', squareHoverMode: 'off' },
         { pieceDisplayMode: 'net-difference', annotationClearMode: 'outside-click', squareHoverMode: 'always' },
@@ -115,6 +120,7 @@ test('a legacy account gets defaults and can update gameplay settings independen
         annotationClearMode: 'outside-click',
         annotationStyle: 'chess-com',
         squareHoverMode: 'always',
+        premoveMode: 'single',
     };
     for (const settings of updates) {
         expected = { ...expected, ...settings };
@@ -134,6 +140,7 @@ test('a legacy account gets defaults and can update gameplay settings independen
             assert.equal(result.body.user.pieceDisplayMode, expected.pieceDisplayMode);
             assert.equal(result.body.user.annotationClearMode, expected.annotationClearMode);
             assert.equal(result.body.user.annotationStyle, expected.annotationStyle);
+            assert.equal(result.body.user.premoveMode, expected.premoveMode);
             assert.equal(result.body.user.squareHoverMode, expected.squareHoverMode);
         }
     }
@@ -142,6 +149,9 @@ test('a legacy account gets defaults and can update gameplay settings independen
 
 test('unauthorized and invalid gameplay requests are rejected before reaching MongoDB', async t => {
     const updateUser = t.mock.method(UserModel.collection, 'findOneAndUpdate', async () => null);
+    for (const premoveMode of ['invalid', null, [], true, 1]) {
+        assert.equal((await request('PATCH', '/users/gameplay', { premoveMode })).status, 400);
+    }
     for (const authToken of [null, 'invalid', jwt.sign({}, secret)]) {
         const result = await request('PATCH', '/users/gameplay', { squareHoverMode: 'off' }, authToken);
         assert.equal(result.status, 401);

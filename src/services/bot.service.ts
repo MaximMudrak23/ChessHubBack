@@ -7,7 +7,8 @@ import { applyMoveToGameState } from '../chess/applyMoveToGameState';
 import { normalizePieces } from '../chess/lib/normalizePieces';
 import type { LastMove } from '../chess/types/chess.types';
 import { getIO } from '../socket/socket';
-import { advanceClock, serializeGame } from '../chess/gameClock';
+import { resolvePremove } from './premove.service';
+import { serializeGame } from '../chess/gameClock';
 import { gameClockService } from './gameClock.service';
 import { gameFinalizerService } from './gameFinalizer.service';
 import { createEngine } from '../engines/EngineFactory';
@@ -110,7 +111,7 @@ export class BotService {
 
             if (!parsedMove) throw new Error('ENGINE_UNPARSABLE_MOVE');
 
-            const result = applyMoveToGameState({
+            const moveResult = applyMoveToGameState({
                 pieces: freshPieces,
                 currentTurn: freshGame.currentTurn as any,
                 moves: freshGame.moves as any,
@@ -123,13 +124,14 @@ export class BotService {
                 promotion: parsedMove.promotion,
             });
 
-            if (!result) throw new Error('ENGINE_ILLEGAL_MOVE');
+            if (!moveResult) throw new Error('ENGINE_ILLEGAL_MOVE');
 
             const movedAt = Date.now();
             if (await gameClockService.expireIfDue(freshGame, movedAt)) {
                 return { game: freshGame, gameStatus: 'timeout' as const };
             }
 
+            const { result, clock, commit } = await resolvePremove(freshGame, moveResult, movedAt);
             const state = {
                 pieces: result.pieces,
                 currentTurn: result.currentTurn,
@@ -164,7 +166,7 @@ export class BotService {
                     {
                         $set: {
                             ...state,
-                            ...(freshGame.clock && { clock: advanceClock(freshGame.clock, turn, movedAt) }),
+                            ...(clock && { clock }),
                             botAttempts: 0,
                             botRetryAt: new Date(movedAt + 500),
                         },
@@ -178,6 +180,7 @@ export class BotService {
                 finalGameDoc = savedGame;
             }
 
+            commit();
             const updatedGame = {
                 ...serializeGame(finalGameDoc),
                 moveMeta: result.moveMeta,

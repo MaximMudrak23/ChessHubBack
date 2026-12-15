@@ -2,6 +2,7 @@ import { UserModel } from "../models/User.model";
 import { getSelfUserDTO } from "../dtos/user.dto";
 import { uploadAvatarToCloudinary } from '../utils/uploadAvatar';
 import type { Appearance } from '../utils/appearance';
+import { cancelPremoves } from './premove.service';
 import type { GameplaySettings } from '../utils/gameplay';
 
 class UserService {
@@ -13,6 +14,7 @@ class UserService {
         );
         if (!updatedUser) throw new Error('USER NOT FOUND');
 
+        if (settings.premoveMode !== undefined) cancelPremoves(userID);
         return getSelfUserDTO(updatedUser);
     }
 
