@@ -5,31 +5,16 @@ import type {
     Square,
 } from '../../types/chess.types';
 
-import { getPieceSide } from '../getPiece';
-
-// Returns promoted piece code.
-// Current version always promotes pawn to queen.
+export function isPromotionMove(piece: PieceType, targetSquare: Square) {
+    return (piece.piece === 'wp' && targetSquare[1] === '8') ||
+        (piece.piece === 'bp' && targetSquare[1] === '1');
+}
 
 export function getPromotedPiece(
     piece: PieceType,
     targetSquare: Square,
     promotion?: PromotionPiece,
 ): PieceCode | null {
-    if (piece.piece[1] !== 'p' || !promotion) {
-        return null;
-    }
-
-    const side = getPieceSide(piece);
-
-    const isPromotionSquare =
-        (side === 'white' && targetSquare[1] === '8') ||
-        (side === 'black' && targetSquare[1] === '1');
-
-    if (!isPromotionSquare) {
-        return null;
-    }
-
-    const color = side === 'white' ? 'w' : 'b';
-
-    return `${color}${promotion}` as PieceCode;
+    if (!promotion || !isPromotionMove(piece, targetSquare)) return null;
+    return `${piece.piece[0]}${promotion}` as PieceCode;
 }

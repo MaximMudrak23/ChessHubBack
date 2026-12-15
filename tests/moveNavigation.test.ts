@@ -89,6 +89,37 @@ test('history records the removed pawn after en passant while retaining its earl
     assert.equal(result.moves[2]?.whiteMove, 'exd6');
 });
 
+test('en passant can be the only legal answer to a check', () => {
+    const state = initialState([
+        { id: 'wk1', piece: 'wk', square: 'e4', hasMoved: true },
+        { id: 'wp1', piece: 'wp', square: 'd3' },
+        { id: 'wp2', piece: 'wp', square: 'e3' },
+        { id: 'wp3', piece: 'wp', square: 'f3' },
+        { id: 'wp4', piece: 'wp', square: 'd4' },
+        { id: 'wp5', piece: 'wp', square: 'f4' },
+        { id: 'wp6', piece: 'wp', square: 'e5' },
+        { id: 'wp7', piece: 'wp', square: 'f5' },
+        { id: 'bk1', piece: 'bk', square: 'h8', hasMoved: true },
+        { id: 'br1', piece: 'br', square: 'd8', hasMoved: true },
+        { id: 'bp1', piece: 'bp', square: 'd7' },
+    ]);
+    const check = applyMoveToGameState({ ...state, currentTurn: 'black', pieceID: 'bp1', targetSquare: 'd5' });
+    assert.equal(check?.gameStatus, 'playing');
+    assert.equal(check.moveMeta.isCheck, true);
+    assert.equal(check.moveMeta.isCheckmate, false);
+    assert.equal(move({ ...state, ...check }, 'wp6', 'd6').pieces.some(piece => piece.id === 'bp1'), false);
+});
+
+test('a pawn can underpromote when the side has no other destination', () => {
+    const pieces: PieceType[] = [
+        { id: 'wk1', piece: 'wk', square: 'a1', hasMoved: true },
+        { id: 'wp1', piece: 'wp', square: 'h7' },
+        { id: 'bk1', piece: 'bk', square: 'c3', hasMoved: true },
+        { id: 'bq1', piece: 'bq', square: 'c2' },
+    ];
+    assert.equal(move(initialState(pieces), 'wp1', 'h8', 'n').pieces.find(piece => piece.id === 'wp1')?.piece, 'wn');
+});
+
 for (const promotion of ['q', 'r', 'b', 'n'] as const) {
     test(`history records the promoted ${promotion} and preserves the pawn in the previous state`, () => {
         const state = initialState([

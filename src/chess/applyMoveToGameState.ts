@@ -4,7 +4,7 @@ import { isMoveSafe } from './lib/isMoveSafe';
 import { getPieceById, getPieceSide } from './lib/getPiece';
 
 import { getMoveFlags } from './lib/applyMove/getMoveFlags';
-import { getPromotedPiece } from './lib/applyMove/getPromotedPiece';
+import { getPromotedPiece, isPromotionMove } from './lib/applyMove/getPromotedPiece';
 import { getNextPieces } from './lib/applyMove/getNextPieces';
 import { updateMoveCounters } from './lib/applyMove/updateMoveCounters';
 import { addMoveToHistory } from './lib/applyMove/addMoveToHistory';
@@ -86,20 +86,12 @@ export function applyMoveToGameState(input: ApplyMoveInput): ApplyMoveResult | n
         return null;
     }
 
-    const selectedSide = getPieceSide(selectedPiece);
-
-    const isPromotionMove =
-        selectedPiece.piece[1] === 'p' &&
-        (
-            (selectedSide === 'white' && targetSquare[1] === '8') ||
-            (selectedSide === 'black' && targetSquare[1] === '1')
-        );
-
-    if (isPromotionMove && !promotion) {
+    const promotes = isPromotionMove(selectedPiece, targetSquare);
+    if (promotes && !promotion) {
         return null;
     }
 
-    if (!isPromotionMove && promotion) {
+    if (!promotes && promotion) {
         return null;
     }
 
@@ -127,8 +119,13 @@ export function applyMoveToGameState(input: ApplyMoveInput): ApplyMoveResult | n
         isCastling: flags.isCastling,
     });
 
+    const nextLastMove = {
+        piece: selectedPiece.piece,
+        from: selectedPiece.square,
+        to: targetSquare,
+    };
     const givesCheck = isKingInCheck(nextPieces, nextTurn);
-    const isMate = givesCheck && !hasLegalMoves(nextPieces, nextTurn);
+    const isMate = givesCheck && !hasLegalMoves(nextPieces, nextTurn, nextLastMove);
 
     const moveLabel = createMoveLabel({
         piece: selectedPiece,
@@ -149,12 +146,6 @@ export function applyMoveToGameState(input: ApplyMoveInput): ApplyMoveResult | n
         isRealCapture: flags.isRealCapture,
     });
 
-    const nextLastMove = {
-        piece: selectedPiece.piece,
-        from: selectedPiece.square,
-        to: targetSquare,
-    };
-
     const nextPositionHistory = addPositionToHistory({
         pieces: nextPieces,
         nextTurn,
@@ -167,6 +158,7 @@ export function applyMoveToGameState(input: ApplyMoveInput): ApplyMoveResult | n
     const nextGameStatus = getGameStatus({
         pieces: nextPieces,
         currentTurn: nextTurn,
+        lastMove: nextLastMove,
         halfmoveClock: counters.halfmoveClock,
         positionHistory: nextPositionHistory,
     });

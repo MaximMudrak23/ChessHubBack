@@ -1,4 +1,4 @@
-import type {GameStatus, PieceType, Side} from '../../types/chess.types';
+import type { GameStatus, LastMove, PieceType, Side } from '../../types/chess.types';
 import { hasInsufficientMaterial } from '../hasInsufficientMaterial';
 import { hasLegalMoves } from '../hasLegalMoves';
 import { isKingInCheck } from '../isKingInCheck';
@@ -6,6 +6,7 @@ import { isKingInCheck } from '../isKingInCheck';
 type Args = {
     pieces: PieceType[];
     currentTurn: Side;
+    lastMove?: LastMove;
     halfmoveClock: number;
     positionHistory: string[];
 };
@@ -15,11 +16,12 @@ type Args = {
 export function getGameStatus({
     pieces,
     currentTurn,
+    lastMove,
     halfmoveClock,
     positionHistory,
 }: Args): GameStatus {
     const isCheck = isKingInCheck(pieces, currentTurn);
-    const hasMoves = hasLegalMoves(pieces, currentTurn);
+    const hasMoves = hasLegalMoves(pieces, currentTurn, lastMove);
 
     const currentPositionKey =
         positionHistory[positionHistory.length - 1];

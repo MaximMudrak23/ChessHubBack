@@ -5,7 +5,7 @@ import { BotModel } from "../models/Bot.model";
 import { MatchTicketModel } from "../models/MatchTicket.model";
 import { getSelfUserDTO } from "../dtos/user.dto";
 import { applyMoveToGameState } from "../chess/applyMoveToGameState";
-import type { Square, PromotionPiece, Side } from "../chess/types/chess.types";
+import type { LastMove, Square, PromotionPiece, Side } from "../chess/types/chess.types";
 import { normalizePieces } from "../chess/lib/normalizePieces";
 import { getIO, getUserRoom, publishMatchmakingCounts } from "../socket/socket";
 import { getGameStatus } from "../chess/lib/applyMove/getGameStatus";
@@ -126,6 +126,7 @@ class GameService {
             const gameStatus = getGameStatus({
                 pieces: normalizePieces(existingGame.pieces),
                 currentTurn: existingGame.currentTurn as Side,
+                lastMove: existingGame.lastMove as LastMove,
                 halfmoveClock: existingGame.halfmoveClock,
                 positionHistory: existingGame.positionHistory,
             });

@@ -1,4 +1,4 @@
-import type {PieceType, Side} from '../types/chess.types';
+import type { LastMove, PieceType, Side } from '../types/chess.types';
 import { getPieceSide } from './getPiece';
 import { getAvailableMoves } from './getAvailableMoves';
 
@@ -7,6 +7,7 @@ import { getAvailableMoves } from './getAvailableMoves';
 export function hasLegalMoves(
     pieces: PieceType[],
     side: Side,
+    lastMove?: LastMove,
 ) {
     const sidePieces = pieces.filter(
         p => getPieceSide(p) === side,
@@ -14,6 +15,6 @@ export function hasLegalMoves(
 
     return sidePieces.some(
         piece =>
-            getAvailableMoves(piece, pieces).length > 0,
+            getAvailableMoves(piece, pieces, lastMove).length > 0,
     );
 }
