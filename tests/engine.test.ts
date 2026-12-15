@@ -25,7 +25,7 @@ const input = `require('node:readline').createInterface({input:process.stdin}).o
 
 test('UCI parser waits for a complete fragmented bestmove and tolerates stderr diagnostics', async t => {
     const file = await executable(t, input + `
-        if(line.startsWith('go ')) {
+        if(line === 'go movetime 500') {
             process.stderr.write('diagnostic\\n');
             process.stdout.write('info depth 1\\nbestmove e2');
             setTimeout(()=>process.stdout.write('e4 ponder e7e5\\n'),20);

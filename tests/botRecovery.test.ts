@@ -70,11 +70,12 @@ test('MongoDB bot recovery and matchmaking integration', { skip: !process.env.TE
             return 'e2e4';
         });
         await Promise.all([new BotService().makeBotMove(String(g._id)), new BotService().makeBotMove(String(g._id))]);
-        const saved = await GameModel.findById(g._id);
+        const saved = await GameModel.collection.findOne({ _id: g._id });
         assert.equal(calls, 1);
         assert.equal(saved!.__v, 1);
         assert.equal(saved!.currentTurn, 'black');
-        assert.equal('botLeaseToken' in saved!.toObject(), false);
+        assert.equal(saved!.botLeaseToken, undefined);
+        assert.equal(saved!.botLeaseUntil, undefined);
         await GameModel.deleteMany({});
     });
 
@@ -106,6 +107,10 @@ test('MongoDB bot recovery and matchmaking integration', { skip: !process.env.TE
         assert.equal(raw!.botLeaseToken, undefined);
         await new BotService().makeBotMove(String(g._id));
         assert.equal(engine.mock.callCount(), 1);
+        await GameModel.updateOne({ _id: g._id }, { $set: { botRetryAt: new Date(0) } });
+        await botService.makeBotMove(String(g._id));
+        raw = await GameModel.collection.findOne({ _id: g._id });
+        assert.equal(raw!.botAttempts, 2);
         engine.mock.mockImplementation(async () => 'e2e4');
         await GameModel.updateOne({ _id: g._id }, { $set: { botRetryAt: new Date(0) } });
         await new BotWorkerService().tick();
@@ -123,6 +128,21 @@ test('MongoDB bot recovery and matchmaking integration', { skip: !process.env.TE
         assert.equal(raw!.botAttempts, 1);
         assert.equal(raw!.__v, 0);
         assert.equal(raw!.currentTurn, 'white');
+        await GameModel.deleteMany({});
+    });
+
+    await t.test('a timeout on the claimed position does not expose retry state', async sub => {
+        const g = await game();
+        await GameModel.updateOne({ _id: g._id }, { $set: {
+            clock: { whiteMs: 2000, blackMs: 3000, deadlineAt: new Date(0) },
+            botAttempts: 2,
+        } });
+        const engine = sub.mock.method(StockfishEngine.prototype, 'getBestMove');
+        const result = await botService.makeBotMove(String(g._id));
+        assert.equal(result?.gameStatus, 'timeout');
+        assert.equal(engine.mock.callCount(), 0);
+        assert.equal('botAttempts' in result.game.toObject(), false);
+        assert.equal((await GameModel.collection.findOne({ _id: g._id }))!.botAttempts, 2);
         await GameModel.deleteMany({});
     });
 

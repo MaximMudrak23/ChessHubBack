@@ -120,7 +120,9 @@ ipconfig getifaddr en0
 
 Bot turns run on the backend, independently of HTTP reads and Socket.IO spectators. A worker checks due games every second, with at most four concurrent engine calls per server. MongoDB leases prevent two workers from committing the same turn. An interrupted lease expires after 30 seconds; a new server then resumes from the saved position.
 
-Engine calls have a 10-second timeout. Failed or illegal moves retry after 2, 4, 8, 16, 32 and then 60 seconds, without changing the position or awarding a loss. Retry state survives restarts. Matchmaking and game finalization require MongoDB transactions (a replica set or Atlas); standalone MongoDB is not supported. Queue recovery runs every five seconds.
+Each bot turn starts a fresh engine with the bot's configured skill and a 500 ms search budget. The game clock still accounts for elapsed time. The next bot turn in the same game becomes eligible 500 ms after the preceding bot move.
+
+Engine calls have a 10-second timeout. Failed or illegal moves retry after 2, 4, 8, 16, 32 and then 60 seconds. Retry state survives restarts. Matchmaking and game finalization require MongoDB transactions (a replica set or Atlas). Queue recovery runs every five seconds.
 
 Recovery and error events are JSON lines in container stdout/stderr (`docker logs chesshub-backend`): `bot_game_resume`, `bot_move_retry`, `bot_move_recovered`, `bot_worker_retry`, `bot_queue_retry`. Regular moves are not logged. Container removal can remove its logs; configure retention through hosting if needed.
 

@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { getGameStatus } from '../chess/lib/applyMove/getGameStatus';
-import { GameModel } from '../models/Game.model';
+import { GameModel, type GameDocument } from '../models/Game.model';
 import { piecesToFen } from '../chess/lib/piecesToFen';
 import { applyEngineMove } from '../chess/lib/applyStockfishMove';
 import { applyMoveToGameState } from '../chess/applyMoveToGameState';
 import { normalizePieces } from '../chess/lib/normalizePieces';
+import type { LastMove } from '../chess/types/chess.types';
 import { getIO } from '../socket/socket';
 import { advanceClock, serializeGame } from '../chess/gameClock';
 import { gameClockService } from './gameClock.service';
@@ -40,28 +41,35 @@ export class BotService {
         const token = randomUUID();
         let attempts = 0;
         let engineName = '';
-        let claimed = false;
+        let ownsLease = false;
         try {
+            const startedAt = Date.now();
+            const leaseUntil = new Date(startedAt + 30_000);
             const claim = await GameModel.findOneAndUpdate(
                 { _id: gameId, ...dueBotTurnFilter() },
-                { $set: { botLeaseToken: token, botLeaseUntil: new Date(Date.now() + 30_000) } },
+                { $set: { botLeaseToken: token, botLeaseUntil: leaseUntil } },
                 { returnDocument: 'after', timestamps: false },
-            ).select('_id +botAttempts');
+            ).select('+botAttempts').lean();
             if (!claim) return null;
-            claimed = true;
-            attempts = claim.botAttempts ?? 0;
-            const game = await GameModel.findById(gameId);
-            if (!game) throw new Error('GAME NOT FOUND');
+            ownsLease = true;
+            const { botAttempts, ...snapshot } = claim;
+            attempts = botAttempts ?? 0;
+            const game = GameModel.hydrate(snapshot);
             if (game.status !== 'active') return null;
 
             const activePlayer = game.currentTurn === 'white' ? game.white : game.black;
             if (activePlayer.playerType !== 'bot') return null;
             if (await gameClockService.expireIfDue(game)) return { game, gameStatus: 'timeout' as const };
 
-            engineName = activePlayer.engine ?? 'stockfish';
+            const engineType = activePlayer.engine ?? 'stockfish';
+            engineName = engineType;
+            const turn = game.currentTurn;
+            const pieces = normalizePieces(game.pieces);
+            const lastMove = game.lastMove as LastMove;
             const status = getGameStatus({
-                pieces: normalizePieces(game.pieces),
-                currentTurn: game.currentTurn,
+                pieces,
+                currentTurn: turn,
+                lastMove,
                 halfmoveClock: game.halfmoveClock,
                 positionHistory: game.positionHistory,
             });
@@ -77,22 +85,9 @@ export class BotService {
                 return { game, gameStatus: status };
             }
             const version = game.__v;
-            const turn = game.currentTurn;
-            const pieces = normalizePieces(game.pieces);
-
-            const fen = piecesToFen(
-                pieces,
-                game.currentTurn as any,
-                game.halfmoveClock,
-                game.fullmoveNumber,
-                game.lastMove as any,
-            );
-
-            const engine = createEngine(activePlayer.engine ?? 'stockfish');
-
-            const engineMove = await engine.getBestMove(fen, {
-                skillLevel: activePlayer.skillLevel ?? 5,
-            });
+            const fen = piecesToFen(pieces, turn, game.halfmoveClock, game.fullmoveNumber, lastMove);
+            const engine = createEngine(engineType);
+            const move = await engine.getBestMove(fen, { skillLevel: activePlayer.skillLevel ?? 5 });
 
             const freshGame = await GameModel.findById(gameId);
             if (!freshGame) throw new Error('GAME NOT FOUND');
@@ -109,7 +104,7 @@ export class BotService {
             const freshPieces = normalizePieces(freshGame.pieces);
 
             const parsedMove = applyEngineMove({
-                move: engineMove,
+                move,
                 pieces: freshPieces,
             });
 
@@ -144,10 +139,11 @@ export class BotService {
                 fullmoveNumber: result.fullmoveNumber,
                 positionHistory: result.positionHistory,
             };
+            let finalGameDoc: GameDocument;
             if (result.gameStatus !== 'playing') {
                 // The final move and result commit together, even when the next side is human.
                 freshGame.set(state);
-                await gameFinalizerService.finishGame({
+                finalGameDoc = await gameFinalizerService.finishGame({
                     game: freshGame,
                     winner: result.gameStatus === 'checkmate'
                         ? result.currentTurn === 'white' ? 'black' : 'white'
@@ -156,7 +152,7 @@ export class BotService {
                     botLeaseToken: token,
                 });
             } else {
-                const updateResult = await GameModel.updateOne(
+                const savedGame = await GameModel.findOneAndUpdate(
                     {
                         _id: freshGame._id,
                         __v: freshGame.__v,
@@ -172,14 +168,15 @@ export class BotService {
                             botAttempts: 0,
                             botRetryAt: new Date(movedAt + 500),
                         },
+                        $unset: { botLeaseToken: '', botLeaseUntil: '' },
                         $inc: { __v: 1 },
                     },
+                    { returnDocument: 'after' },
                 );
-                if (updateResult.modifiedCount !== 1) return null;
+                if (!savedGame) return null;
+                ownsLease = false;
+                finalGameDoc = savedGame;
             }
-
-            const finalGameDoc = await GameModel.findById(gameId);
-            if (!finalGameDoc) throw new Error('GAME NOT FOUND');
 
             const updatedGame = {
                 ...serializeGame(finalGameDoc),
@@ -195,7 +192,7 @@ export class BotService {
                 gameStatus: result.gameStatus,
             };
         } catch (error) {
-            if (claimed) {
+            if (ownsLease) {
                 const attempt = attempts + 1;
                 const delay = Math.min(60_000, 1000 * 2 ** Math.min(attempt, 6));
                 await GameModel.updateOne(
@@ -211,7 +208,7 @@ export class BotService {
             return null;
         } finally {
             try {
-                if (claimed) await GameModel.updateOne(
+                if (ownsLease) await GameModel.updateOne(
                     { _id: gameId, botLeaseToken: token },
                     { $unset: { botLeaseToken: '', botLeaseUntil: '' } },
                     { timestamps: false },

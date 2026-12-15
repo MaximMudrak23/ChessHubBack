@@ -67,11 +67,18 @@ function fixture(t: TestContext, overrides: Record<string, unknown> = {}) {
     const broadcast = t.mock.fn();
     const emit = t.mock.method(io, 'to', () => ({ emit: broadcast }));
     const botTurn = t.mock.method(botService, 'makeBotMove');
-    t.mock.method(GameModel, 'findOneAndUpdate', () => ({ select: async () =>
-        game.status === 'active' && game[game.currentTurn].playerType === 'bot' ? game : null,
-    }));
+    const findAndUpdate = t.mock.method(GameModel, 'findOneAndUpdate', (_filter: any, update: any) => {
+        if (update.$inc) {
+            game.set(update.$set);
+            game.__v += update.$inc.__v;
+            return Promise.resolve(game);
+        }
+        return { select: () => ({ lean: async () =>
+            game.status === 'active' && game[game.currentTurn].playerType === 'bot' ? game.toObject() : null,
+        }) };
+    });
     t.mock.method(console, 'log', () => {});
-    return { game, save, find, elo, emit, broadcast, botTurn };
+    return { game, save, find, findAndUpdate, elo, emit, broadcast, botTurn };
 }
 
 async function request(path: string, body?: unknown, userId?: string) {
@@ -400,17 +407,13 @@ test('authenticated active-game lookup only reads the requesting user game', asy
 });
 
 test('bot still applies a legal engine move through its internal service', async t => {
-    const { game, save, broadcast } = fixture(t, { black: { playerType: 'bot', playerId: ids.black, engine: 'stockfish' } });
+    const { game, save, find, findAndUpdate, broadcast } = fixture(t, { black: { playerType: 'bot', playerId: ids.black, engine: 'stockfish' } });
     assert.equal((await request('/move', move, ids.white)).status, 200);
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const engine = t.mock.method(StockfishEngine.prototype, 'getBestMove', async () => 'e7e5');
-    const update = t.mock.method(GameModel, 'updateOne', async (_filter: any, value: any) => {
-        if (value.$inc) {
-            game.set(value.$set);
-            game.__v += value.$inc.__v;
-        }
-        return { modifiedCount: 1 };
-    });
+    const update = t.mock.method(GameModel, 'updateOne', async () => ({ modifiedCount: 1 }));
+    const readsBeforeBotTurn = find.mock.callCount();
+    const startedAt = Date.now();
     const result = await botService.makeBotMove(ids.game);
     assert.equal(result?.gameStatus, 'playing');
     assert.equal(result?.game.currentTurn, 'white');
@@ -423,13 +426,55 @@ test('bot still applies a legal engine move through its internal service', async
     assert.deepEqual(broadcast.mock.calls[1].arguments[1].positionHistory, expectedHistory);
     assert.equal(save.mock.callCount(), 1);
     assert.equal(engine.mock.callCount(), 1);
-    assert.equal(update.mock.callCount(), 2);
-    const filter = update.mock.calls[0].arguments[0];
+    assert.deepEqual(engine.mock.calls[0].arguments[1], { skillLevel: 5 });
+    assert.equal(find.mock.callCount() - readsBeforeBotTurn, 1);
+    assert.equal(findAndUpdate.mock.callCount(), 2);
+    assert.equal(update.mock.callCount(), 0);
+    const [filter, committed] = findAndUpdate.mock.calls[1].arguments;
+    assert.deepEqual(committed.$unset, { botLeaseToken: '', botLeaseUntil: '' });
+    const nextBotTurn = committed.$set.botRetryAt.getTime();
+    assert.ok(nextBotTurn >= startedAt + 500 && nextBotTurn <= Date.now() + 500);
     assert.deepEqual({ _id: filter._id, __v: filter.__v, status: filter.status, currentTurn: filter.currentTurn },
         { _id: game._id, __v: 0, status: 'active', currentTurn: 'black' });
     assert.equal(typeof filter.botLeaseToken, 'string');
+    assert.equal(filter.botLeaseToken, findAndUpdate.mock.calls[0].arguments[1].$set.botLeaseToken);
     assert.ok(filter.botLeaseUntil.$gt instanceof Date);
     assert.equal(await botService.makeBotMove(ids.game), null);
+    assert.equal(engine.mock.callCount(), 1);
+});
+
+test('a timed bot turn uses the configured skill and deducts elapsed time from the game clock', async t => {
+    const deadlineAt = new Date(Date.now() + 50_000);
+    fixture(t, {
+        white: { playerType: 'bot', playerId: ids.white, engine: 'stockfish', skillLevel: 12 },
+        clock: { whiteMs: 60_000, blackMs: 30_000, deadlineAt },
+    });
+    const engine = t.mock.method(StockfishEngine.prototype, 'getBestMove', async () => 'e2e4');
+    const result = await botService.makeBotMove(ids.game);
+
+    assert.equal(result?.gameStatus, 'playing');
+    assert.deepEqual(engine.mock.calls[0].arguments[1], { skillLevel: 12 });
+    assert.ok(result!.game.clock!.whiteMs <= 50_000);
+    assert.equal(result!.game.clock!.blackMs, 30_000);
+});
+
+test('a bot uses its engine even when the position has only one legal move', async t => {
+    fixture(t, {
+        white: { playerType: 'bot', playerId: ids.white, engine: 'stockfish' },
+        clock: { whiteMs: 2000, blackMs: 3000, deadlineAt: new Date(Date.now() + 2000) },
+        pieces: [
+            { id: 'wk1', piece: 'wk', square: 'b1', hasMoved: true },
+            { id: 'wp1', piece: 'wp', square: 'a2' },
+            { id: 'bk1', piece: 'bk', square: 'c3', hasMoved: true },
+            { id: 'bq1', piece: 'bq', square: 'c2', hasMoved: true },
+        ],
+    });
+    const engine = t.mock.method(StockfishEngine.prototype, 'getBestMove', async () => 'b1a1');
+    const result = await botService.makeBotMove(ids.game);
+
+    assert.equal(result?.gameStatus, 'playing');
+    assert.equal(result.game.moves[0].whiteMove, 'Ka1');
+    assert.equal(result.game.lastMove?.to, 'a1');
     assert.equal(engine.mock.callCount(), 1);
 });
 
