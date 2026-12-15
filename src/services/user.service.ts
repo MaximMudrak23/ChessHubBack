@@ -19,20 +19,14 @@ class UserService {
     }
 
     async updateAppearance(userID: string, appearance: Appearance) {
-        const existingUser = await UserModel.findById(userID);
-        if (!existingUser) throw new Error('USER NOT FOUND');
-
-        existingUser.boardTheme = appearance.boardTheme;
-        existingUser.pieceSet = appearance.pieceSet;
-        existingUser.menuBackground = appearance.menuBackground;
-
-        // Replace the entire appearance even when some IDs have not changed.
-        for (const field of ['boardTheme', 'pieceSet', 'menuBackground']) {
-            existingUser.markModified(field);
-        }
-
-        await existingUser.save();
-        return getSelfUserDTO(existingUser);
+        const { boardTheme, pieceSet, menuBackground } = appearance;
+        const updatedUser = await UserModel.findByIdAndUpdate(
+            userID,
+            { $set: { boardTheme, pieceSet, menuBackground } },
+            { returnDocument: 'after', runValidators: true },
+        );
+        if (!updatedUser) throw new Error('USER NOT FOUND');
+        return getSelfUserDTO(updatedUser);
     }
 
     async getUserService(userID: string) {
