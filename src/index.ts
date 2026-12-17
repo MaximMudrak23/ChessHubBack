@@ -24,6 +24,11 @@ dotenv.config();
 const app = express();
 const server = createServer(app);
 
+app.use((_, res, next) => {
+    res.setHeader('Content-Security-Policy', "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    next();
+});
 const clientOrigin = getClientOrigin();
 app.use(browserCors(clientOrigin));
 app.use(protectBrowserWrites(clientOrigin));
