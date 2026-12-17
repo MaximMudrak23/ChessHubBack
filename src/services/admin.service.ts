@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import { SessionModel } from '../models/Session.model';
 import { UserModel } from '../models/User.model'
 import { BotModel } from '../models/Bot.model'
 import { KeyModel } from '../models/Key.model';
@@ -7,7 +8,7 @@ import { getPrivateUserDTO } from '../dtos/user.dto';
 import { getPrivateBotDTO } from '../dtos/bot.dto';
 import { botQueueService } from './botQueue.service';
 import { GameModel } from '../models/Game.model';
-import { publishMatchmakingCounts } from '../socket/socket';
+import { disconnectUserSessions, publishMatchmakingCounts } from '../socket/socket';
 import { uploadAvatarToCloudinary } from '../utils/uploadAvatar';
 
 type EngineType = 'stockfish' | 'komodo' | 'dragon' | 'reckless';
@@ -22,6 +23,8 @@ class AdminService {
     async deleteUser(userID: string) {
         const existingUser = await UserModel.findByIdAndDelete(userID);
         if (!existingUser) throw new Error('USER NOT FOUND');
+        disconnectUserSessions(String(existingUser._id));
+        await SessionModel.deleteMany({ userId: existingUser._id });
         const { deletedCount } = await MatchTicketModel.deleteMany({ ownerType: 'user', ownerId: existingUser._id });
         if (deletedCount > 0) void publishMatchmakingCounts();
         return true;

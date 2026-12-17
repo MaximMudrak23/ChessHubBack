@@ -1,41 +1,31 @@
-import { Request, Response, NextFunction } from 'express';
-import jwt from 'jsonwebtoken';
-
-type JwtPayload = {
-    userId: string;
-};
+import type { Request, Response, NextFunction } from 'express';
+import { EXPECTED_USER_HEADER } from '../config/session';
+import { findActiveSession } from '../services/session.service';
+import { getSessionId } from '../utils/sessionCookie';
 
 export interface AuthRequest extends Request {
     userId?: string;
 }
 
-export function authMiddleware(
-    req: AuthRequest,
-    res: Response,
-    next: NextFunction,
-) {
-    try {
-        const authHeader = req.headers.authorization;
+export async function authMiddleware(req: AuthRequest, res: Response, next: NextFunction) {
+    res.setHeader('Cache-Control', 'no-store');
+    const id = getSessionId(req.headers.cookie);
+    if (!id) {
+        res.status(401).json({ message: 'Unauthorized' });
+        return;
+    }
 
-        if (!authHeader) {
-            return res.status(401).json({
-                message: 'Token missing',
-            });
+    try {
+        const session = await findActiveSession(id);
+        const expectedUser = req.get(EXPECTED_USER_HEADER);
+        if (!session || (expectedUser && expectedUser !== String(session.userId))) {
+            res.status(401).json({ message: 'Unauthorized' });
+            return;
         }
 
-        const token = authHeader.split(' ')[1];
-
-        const decoded = jwt.verify(
-            token,
-            process.env.JWT_SECRET!
-        ) as JwtPayload;
-
-        req.userId = decoded.userId;
-
+        req.userId = String(session.userId);
         next();
-    } catch (error) {
-        return res.status(401).json({
-            message: 'Invalid token',
-        });
+    } catch {
+        res.status(503).json({ message: 'Session check unavailable' });
     }
 }

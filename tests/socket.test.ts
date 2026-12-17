@@ -1,10 +1,12 @@
+import { CLIENT_ORIGIN, sessionCookie, stubSessionStore, writeHeaders } from './fixtures/session';
+import { protectBrowserWrites } from '../src/middleware/browser.middleware';
+import authRoutes from '../src/routes/auth.routes';
 import mongoose from 'mongoose';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { after, before, test, type TestContext } from 'node:test';
-import jwt from 'jsonwebtoken';
 import express from 'express';
 import { UserModel } from '../src/models/User.model';
 import { GameModel } from '../src/models/Game.model';
@@ -21,10 +23,10 @@ const ids = {
     viewer: '507f1f77bcf86cd799439012',
     opponent: '507f1f77bcf86cd799439013',
 };
-const secret = 'private-socket-regression-test-secret';
-const originalSecret = process.env.JWT_SECRET;
 const app = express();
+app.use(protectBrowserWrites(CLIENT_ORIGIN));
 app.use(express.json());
+app.use('/auth', authRoutes);
 app.use('/game', gameRoutes);
 app.use('/players', playerRoutes);
 const server = createServer(app);
@@ -32,7 +34,6 @@ let io: ReturnType<typeof initSocket>;
 let baseURL: string;
 
 before(async () => {
-    process.env.JWT_SECRET = secret;
     io = initSocket(server);
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
@@ -40,22 +41,23 @@ before(async () => {
 });
 
 after(async () => {
-    if (originalSecret === undefined) delete process.env.JWT_SECRET;
-    else process.env.JWT_SECRET = originalSecret;
     await new Promise<void>(resolve => io.close(() => resolve()));
 });
 
 function fixture(t: TestContext) {
     t.mock.method(console, 'log', () => {});
-    return t.mock.method(UserModel, 'exists', async () => ({ _id: ids.owner }));
+    return stubSessionStore(t).userExists;
 }
 
-function auth(userId = ids.owner) {
-    return { token: jwt.sign({ userId }, secret, { expiresIn: '1h' }) };
+function auth(userId = ids.owner, ttl?: number) {
+    return { cookie: sessionCookie(userId, ttl), userId };
 }
 
-async function openSocket(t: TestContext, credentials?: unknown, query = '') {
-    const client = new WebSocket(`${baseURL.replace('http:', 'ws:')}/socket.io/?EIO=4&transport=websocket${query}`);
+async function openSocket(t: TestContext, credentials?: { cookie?: string; userId?: string; token?: unknown }, query = '') {
+    const { cookie, ...claim } = credentials ?? {};
+    const client = new WebSocket(`${baseURL.replace('http:', 'ws:')}/socket.io/?EIO=4&transport=websocket${query}`, {
+        headers: { Origin: CLIENT_ORIGIN, ...(cookie ? { Cookie: cookie } : {}) },
+    });
     const packets: string[] = [];
     client.addEventListener('message', event => {
         const packet = String(event.data);
@@ -84,7 +86,7 @@ async function openSocket(t: TestContext, credentials?: unknown, query = '') {
     }
 
     await once(client, 'open');
-    client.send(`40${credentials === undefined ? '' : JSON.stringify(credentials)}`);
+    client.send(`40${credentials === undefined ? '' : JSON.stringify(claim)}`);
     const handshake = await waitForPacket(packet => packet.startsWith('40') || packet.startsWith('44'));
     let sequence = 0;
     return {
@@ -147,52 +149,61 @@ test('game:join cannot access private rooms by passing a room name', async t => 
     }
 });
 
-for (const [name, token] of [
-    ['empty', ''],
-    ['non-string', { userId: ids.owner }],
-    ['malformed', 'invalid-jwt'],
-    ['forged', jwt.sign({ userId: ids.owner }, 'attacker-secret')],
-    ['expired', jwt.sign({ userId: ids.owner }, secret, { expiresIn: -1 })],
-    ['wrong algorithm', jwt.sign({ userId: ids.owner }, secret, { algorithm: 'HS384' })],
-    ['missing user', jwt.sign({}, secret)],
-    ['invalid user', jwt.sign({ userId: 'invalid' }, secret)],
-    ['selector user', jwt.sign({ userId: { $ne: null } }, secret)],
-] as const) {
-    test(`invalid ${name} credentials cannot establish a personal session`, async t => {
-        const exists = fixture(t);
-        const client = await openSocket(t, { token });
+test('malformed cookies, expired cookies and legacy auth tokens do not authenticate sockets', async t => {
+    const exists = fixture(t);
+    for (const credentials of [
+        { cookie: 'chesshub_session=invalid', userId: ids.owner },
+        auth(ids.owner, -1),
+        { token: 'legacy-bearer' },
+    ]) {
+        const client = await openSocket(t, credentials);
         assert.equal(client.handshake, '44{"message":"Unauthorized"}');
-        assert.equal(exists.mock.callCount(), 0);
-    });
-}
+    }
+    assert.equal(exists.mock.callCount(), 0);
+});
 
-for (const failure of ['deleted user', 'database failure', 'missing secret']) {
+for (const failure of ['deleted user', 'database failure']) {
     test(`personal authentication fails closed for ${failure}`, async t => {
         const exists = fixture(t);
         if (failure === 'deleted user') exists.mock.mockImplementation(async () => null);
-        if (failure === 'database failure') exists.mock.mockImplementation(async () => { throw new Error('private database details'); });
-        if (failure === 'missing secret') {
-            delete process.env.JWT_SECRET;
-            t.after(() => { process.env.JWT_SECRET = secret; });
-        }
+        else exists.mock.mockImplementation(async () => { throw new Error('private database details'); });
         const client = await openSocket(t, auth());
-        assert.equal(client.handshake, '44{"message":"Unauthorized"}');
+        assert.equal(client.handshake, failure === 'deleted user'
+            ? '44{"message":"Unauthorized"}' : '44{"message":"Session check unavailable"}');
     });
 }
 
-test('claimed identity and query tokens cannot grant personal access', async t => {
-    const exists = fixture(t);
-    const anonymous = await openSocket(t, { userId: ids.owner }, `&token=${auth().token}&userId=${ids.owner}`);
-    await anonymous.emit('matchmaking:join', ids.owner);
-    assert.equal(anonymous.socket.rooms.has(getUserRoom(ids.owner)), false);
-    assert.equal(anonymous.socket.rooms.has(getMatchmakingRoom(ids.owner)), false);
-    assert.equal(exists.mock.callCount(), 0);
+test('the socket rejects a claimed user without a matching session cookie', async t => {
+    fixture(t);
+    const anonymous = await openSocket(t, { userId: ids.owner }, `&token=legacy&userId=${ids.owner}`);
+    assert.equal(anonymous.handshake, '44{"message":"Unauthorized"}');
 
     const viewer = await openSocket(t, { ...auth(ids.viewer), userId: ids.owner });
-    await viewer.emit('matchmaking:join', ids.owner);
-    assert.equal(viewer.socket.rooms.has(getUserRoom(ids.viewer)), true);
-    assert.equal(viewer.socket.rooms.has(getUserRoom(ids.owner)), false);
-    assert.equal(viewer.socket.rooms.has(getMatchmakingRoom(ids.owner)), false);
+    assert.equal(viewer.handshake, '44{"message":"Unauthorized"}');
+});
+
+test('Engine.IO blocks a foreign Origin for polling and WebSocket', async () => {
+    const headers = { Origin: 'https://other.example', Cookie: auth().cookie };
+    const response = await fetch(`${baseURL}/socket.io/?EIO=4&transport=polling`, { headers });
+    assert.equal(response.status, 400);
+    const socket = new WebSocket(`${baseURL.replace('http:', 'ws:')}/socket.io/?EIO=4&transport=websocket`, { headers });
+    const [closed] = await new Promise<[CloseEvent]>(resolve => {
+        socket.addEventListener('close', event => resolve([event]), { once: true });
+    });
+    assert.equal(closed.code, 1006);
+});
+
+test('HTTP logout disconnects the session socket and its cookie cannot reconnect', async t => {
+    fixture(t);
+    const credentials = auth();
+    const client = await openSocket(t, credentials);
+    const disconnected = once(client.socket, 'disconnect');
+    const response = await fetch(`${baseURL}/auth/logout`, {
+        method: 'POST', headers: { ...writeHeaders, Cookie: credentials.cookie },
+    });
+    assert.equal(response.status, 204);
+    await disconnected;
+    assert.equal((await openSocket(t, credentials)).handshake, '44{"message":"Unauthorized"}');
 });
 
 for (const event of ['game:join', 'game:leave', 'player:watch', 'player:unwatch', 'matchmaking:join', 'matchmaking:leave']) {
@@ -338,7 +349,7 @@ test('a spectator can load a profile, open its game and receive real moves witho
     t.mock.method(UserModel, 'findById', async () => ({ _id: ids.owner, name: 'Player' }));
     t.mock.method(game, 'save', async () => game);
     const viewer = await openSocket(t, auth(ids.viewer));
-    const headers = { Authorization: `Bearer ${auth(ids.viewer).token}` };
+    const headers = { ...writeHeaders, Cookie: auth(ids.viewer).cookie };
     const profile = await fetch(`${baseURL}/players/profile/${ids.owner}`, { headers });
     assert.equal(profile.status, 200);
     assert.equal((await profile.json()).user.id, ids.owner);
@@ -358,7 +369,7 @@ test('a spectator can load a profile, open its game and receive real moves witho
     assert.equal(forbidden.status, 403);
     const played = await fetch(`${baseURL}/game/move`, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${auth().token}`, 'Content-Type': 'application/json' },
+        headers: { ...writeHeaders, Cookie: auth().cookie, 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
     });
     assert.equal(played.status, 200);
@@ -385,7 +396,7 @@ test('reconnection reauthenticates private rooms and permits public resubscripti
     await disconnected;
     assert.equal(oldSocket.rooms.size, 0);
     const second = await openSocket(t, auth());
-    assert.equal(exists.mock.callCount(), 2);
+    assert.equal(exists.mock.callCount(), 4);
     assert.equal(second.socket.rooms.has(getUserRoom(ids.owner)), true);
     assert.equal(second.socket.rooms.has(getMatchmakingRoom(ids.owner)), false);
     await second.emit('player:watch', ids.opponent);
@@ -431,7 +442,7 @@ test('reconnection cannot restore private access for a deleted account', async t
 
 test('expired sessions are disconnected and lose both personal rooms', async t => {
     fixture(t);
-    const credentials = { token: jwt.sign({ userId: ids.owner }, secret, { expiresIn: 2 }) };
+    const credentials = auth(ids.owner, 500);
     const client = await openSocket(t, credentials);
     const socket = client.socket;
     await client.emit('matchmaking:join', ids.owner);

@@ -1,11 +1,12 @@
+import { protectBrowserWrites } from '../src/middleware/browser.middleware';
+import { sessionCookie, stubSessionStore, CLIENT_ORIGIN, writeHeaders } from './fixtures/session';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { after, before, test } from 'node:test';
+import { after, before, beforeEach, test } from 'node:test';
 import bcrypt from 'bcrypt';
 import express from 'express';
-import jwt from 'jsonwebtoken';
 import { Types } from 'mongoose';
 import { UserModel } from '../src/models/User.model';
 import authRoutes from '../src/routes/auth.routes';
@@ -13,31 +14,29 @@ import userRoutes from '../src/routes/user.routes';
 import type { GameplaySettings } from '../src/utils/gameplay';
 
 const app = express();
+app.use(protectBrowserWrites(CLIENT_ORIGIN));
 app.use(express.json());
 app.use('/auth', authRoutes);
 app.use('/users', userRoutes);
 
 const server = createServer(app);
-const secret = 'gameplay-test-secret';
-const originalJwtSecret = process.env.JWT_SECRET;
 const password = 'gameplay-test-password';
 const account = {
     _id: new Types.ObjectId(),
-    email: 'gameplay@example.test',
+    login: 'gameplay',
     name: 'Gameplay User',
     password: bcrypt.hashSync(password, 4),
 };
-const token = jwt.sign({ userId: account._id.toString() }, secret);
+const token = sessionCookie(account._id.toString());
+
+beforeEach(t => { stubSessionStore(t); });
 
 before(async () => {
-    process.env.JWT_SECRET = secret;
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
 });
 
 after(async () => {
-    if (originalJwtSecret === undefined) delete process.env.JWT_SECRET;
-    else process.env.JWT_SECRET = originalJwtSecret;
     if (!server.listening) return;
     await new Promise<void>((resolve, reject) => {
         server.close(error => error ? reject(error) : resolve());
@@ -49,8 +48,8 @@ async function request(method: string, path: string, body?: unknown, authToken: 
     const response = await fetch(`http://127.0.0.1:${port}${path}`, {
         method,
         headers: {
-            'Content-Type': 'application/json',
-            ...(authToken === null ? {} : { Authorization: `Bearer ${authToken}` }),
+            ...writeHeaders, 'Content-Type': 'application/json',
+            ...(authToken === null ? {} : { Cookie: authToken }),
         },
         body: JSON.stringify(body),
     });
@@ -92,7 +91,7 @@ test('a legacy account gets defaults and can update gameplay settings independen
         return stored;
     });
 
-    const login = () => request('POST', '/auth/login', { email: account.email, password }, null);
+    const login = () => request('POST', '/auth/login', { login: account.login, password }, null);
     const me = () => request('GET', '/auth/me');
     for (const result of [await login(), await me()]) {
         assert.equal(result.status, 200);
@@ -152,7 +151,7 @@ test('unauthorized and invalid gameplay requests are rejected before reaching Mo
     for (const premoveMode of ['invalid', null, [], true, 1]) {
         assert.equal((await request('PATCH', '/users/gameplay', { premoveMode })).status, 400);
     }
-    for (const authToken of [null, 'invalid', jwt.sign({}, secret)]) {
+    for (const authToken of [null, 'invalid', 'chesshub_session=malformed']) {
         const result = await request('PATCH', '/users/gameplay', { squareHoverMode: 'off' }, authToken);
         assert.equal(result.status, 401);
     }

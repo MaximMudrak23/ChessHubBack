@@ -1,10 +1,10 @@
+import { sessionCookie, stubSessionStore } from './fixtures/session';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { after, before, test } from 'node:test';
+import { after, before, beforeEach, test } from 'node:test';
 import express from 'express';
-import jwt from 'jsonwebtoken';
 import { Types, type PipelineStage } from 'mongoose';
 import gameRoutes from '../src/routes/game.routes';
 import { GameModel } from '../src/models/Game.model';
@@ -17,30 +17,27 @@ const ids = {
     white: new Types.ObjectId('507f1f77bcf86cd799439011'),
     black: new Types.ObjectId('507f1f77bcf86cd799439012'),
 };
-const secret = 'game-history-test-secret';
-const originalSecret = process.env.JWT_SECRET;
 const app = express();
 app.set('env', 'test');
 app.use('/game', gameRoutes);
 const server = createServer(app);
 let baseURL: string;
 
+beforeEach(t => { stubSessionStore(t); });
+
 before(async () => {
-    process.env.JWT_SECRET = secret;
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     baseURL = `http://127.0.0.1:${(server.address() as AddressInfo).port}/game/history`;
 });
 
 after(async () => {
-    if (originalSecret === undefined) delete process.env.JWT_SECRET;
-    else process.env.JWT_SECRET = originalSecret;
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
 });
 
-async function request(query = '', token: string | null = jwt.sign({ userId: String(ids.white) }, secret)) {
+async function request(query = '', token: string | null = sessionCookie(String(ids.white))) {
     const response = await fetch(`${baseURL}${query}`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        headers: token ? { Cookie: token } : {},
     });
     return { status: response.status, body: await response.json() };
 }
@@ -62,11 +59,11 @@ test('history rejects missing, invalid and incomplete credentials before queryin
     for (const token of [
         null,
         'invalid-token',
-        jwt.sign({ userId: String(ids.white) }, 'wrong-secret'),
-        jwt.sign({ userId: String(ids.white) }, secret, { expiresIn: -1 }),
-        jwt.sign({}, secret),
-        jwt.sign({ userId: { $ne: null } }, secret),
-        jwt.sign({ userId: 'invalid-id' }, secret),
+        'chesshub_session=invalid',
+        sessionCookie(String(ids.white), -1),
+        'chesshub_session=malformed',
+        'chesshub_session=selector',
+        'chesshub_session=invalid-id',
     ]) {
         assert.equal((await request('', token)).status, 401);
     }
@@ -97,7 +94,7 @@ for (const userSide of ['white', 'black'] as const) {
     for (const winner of ['white', 'black', 'draw'] as const) {
         test(`history reports ${winner} result relative to the ${userSide} participant`, async t => {
             t.mock.method(GameModel, 'aggregate', async () => [{ games: [record({ winner })], total: [{ count: 1 }] }]);
-            const result = await request('', jwt.sign({ userId: String(ids[userSide]) }, secret));
+            const result = await request('', sessionCookie(String(ids[userSide])));
             assert.equal(result.status, 200);
             assert.deepEqual(result.body, {
                 games: [{
@@ -138,7 +135,7 @@ test('history keeps missing historical profile fields explicit and preserves a z
     assert.equal(result.body.games[0].movesCount, 0);
 });
 
-test('history query restricts participants to the JWT identity and orders legacy and new games together', async t => {
+test('history query restricts participants to the session user and orders legacy and new games together', async t => {
     let pipeline: PipelineStage[] = [];
     t.mock.method(GameModel, 'aggregate', async (stages: PipelineStage[]) => {
         pipeline = stages;

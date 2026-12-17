@@ -1,10 +1,11 @@
+import { protectBrowserWrites } from '../src/middleware/browser.middleware';
+import { sessionCookie, stubSessionStore, CLIENT_ORIGIN, writeHeaders } from './fixtures/session';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { after, before, test, type TestContext } from 'node:test';
+import { after, before, beforeEach, test, type TestContext } from 'node:test';
 import express from 'express';
-import jwt from 'jsonwebtoken';
 import mongoose from 'mongoose';
 import gameRoutes from '../src/routes/game.routes';
 import { GameModel } from '../src/models/Game.model';
@@ -25,18 +26,18 @@ const ids = {
     black: '507f1f77bcf86cd799439012',
     outsider: '507f1f77bcf86cd799439013',
 };
-const secret = 'game-authorization-regression-test-secret';
-const originalSecret = process.env.JWT_SECRET;
 const app = express();
 app.set('env', 'test');
+app.use(protectBrowserWrites(CLIENT_ORIGIN));
 app.use(express.json());
 app.use('/game', gameRoutes);
 const server = createServer(app);
 let baseURL: string;
 let io: ReturnType<typeof initSocket>;
 
+beforeEach(t => { stubSessionStore(t); });
+
 before(async () => {
-    process.env.JWT_SECRET = secret;
     io = initSocket(server);
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
@@ -44,8 +45,6 @@ before(async () => {
 });
 
 after(async () => {
-    if (originalSecret === undefined) delete process.env.JWT_SECRET;
-    else process.env.JWT_SECRET = originalSecret;
     await new Promise<void>(resolve => io.close(() => resolve()));
 });
 
@@ -86,8 +85,8 @@ async function request(path: string, body?: unknown, userId?: string) {
     const response = await fetch(`${baseURL}/game${path}`, {
         method: body === undefined ? 'GET' : 'POST',
         headers: {
-            'Content-Type': 'application/json',
-            ...(userId ? { Authorization: `Bearer ${jwt.sign({ userId }, secret)}` } : {}),
+            ...writeHeaders, 'Content-Type': 'application/json',
+            ...(userId ? { Cookie: sessionCookie(userId) } : {}),
         },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
@@ -138,18 +137,18 @@ for (const reason of ['resignation', 'stalemate', 'fifty-move-draw', 'threefold-
 }
 
 for (const [path, body] of [['/move', move], ['/finish', finish]] as const) {
-    test(`${path} requires authentication and rejects invalid JWTs`, async t => {
+    test(`${path} requires a valid session cookie`, async t => {
         const { find } = fixture(t);
         assert.equal((await request(path, body)).status, 401);
         for (const token of [
             'invalid-token',
-            jwt.sign({ userId: ids.white }, 'wrong-secret'),
-            jwt.sign({ userId: ids.white }, secret, { expiresIn: -1 }),
-            jwt.sign({}, secret),
+            'chesshub_session=invalid',
+            sessionCookie(ids.white, -1),
+            'chesshub_session=malformed',
         ]) {
             const response = await fetch(`${baseURL}/game${path}`, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+                headers: { ...writeHeaders, 'Content-Type': 'application/json', Cookie: token },
                 body: JSON.stringify(body),
             });
             assert.equal(response.status, 401);

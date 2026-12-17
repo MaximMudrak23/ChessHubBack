@@ -234,7 +234,7 @@ test('MongoDB bot recovery and matchmaking integration', { skip: !process.env.TE
 
     await t.test('parallel find requests share one ticket and cancellation clears legacy duplicates', async () => {
         const user = await UserModel.create({
-            name: 'Search', email: 'search@example.invalid', password: randomUUID(), elo: 2000, ratings: { rapid: 2000 },
+            name: 'Search', login: 'search', password: randomUUID(), elo: 2000, ratings: { rapid: 2000 },
         });
         const id = String(user._id);
         const filter = { ownerType: 'user', ownerId: user._id, status: 'searching' } as const;
@@ -248,7 +248,7 @@ test('MongoDB bot recovery and matchmaking integration', { skip: !process.env.TE
 
     await t.test('finishing a game with a stale ticket cannot pair the user with another bot', async () => {
         const user = await UserModel.create({
-            name: 'Player', email: 'player@example.invalid', password: randomUUID(), elo: 3000, ratings: { rapid: 3000 },
+            name: 'Player', login: 'player', password: randomUUID(), elo: 3000, ratings: { rapid: 3000 },
         });
         const id = String(user._id);
         const ticket = { ownerType: 'user', ownerId: user._id, elo: user.elo } as const;
@@ -281,7 +281,7 @@ test('MongoDB bot recovery and matchmaking integration', { skip: !process.env.TE
 
     await t.test('the same bot returning to the queue after checkmate cannot start an automatic rematch', async sub => {
         const user = await UserModel.create({
-            name: 'Mate', email: 'mate@example.invalid', password: randomUUID(), elo: 4000, ratings: { rapid: 4000 },
+            name: 'Mate', login: 'mate', password: randomUUID(), elo: 4000, ratings: { rapid: 4000 },
         });
         const id = String(user._id);
         const bot = await BotModel.create({ name: 'Returning bot', status: 'playing', elo: user.elo, ratings: { rapid: user.elo } });
@@ -322,7 +322,7 @@ test('MongoDB bot recovery and matchmaking integration', { skip: !process.env.TE
 
     await t.test('a match waits until the rating gap fits both search ranges', async () => {
         const user = await UserModel.create({
-            name: 'New search', email: 'new-search@example.invalid', password: randomUUID(), elo: 7900, ratings: { rapid: 7900 },
+            name: 'New search', login: 'new_search', password: randomUUID(), elo: 7900, ratings: { rapid: 7900 },
         });
         const bot = await BotModel.create({ name: 'Wide search', status: 'searching', elo: 7000 });
         const botTicket = await MatchTicketModel.create({
@@ -346,7 +346,7 @@ test('MongoDB bot recovery and matchmaking integration', { skip: !process.env.TE
 
     await t.test('player search skips an older incompatible ticket for a compatible one', async () => {
         const user = await UserModel.create({
-            name: 'Long search', email: 'long-search@example.invalid', password: randomUUID(), elo: 9000, ratings: { rapid: 9000 },
+            name: 'Long search', login: 'long_search', password: randomUUID(), elo: 9000, ratings: { rapid: 9000 },
         });
         const bots = await BotModel.create([
             { name: 'Out of range', status: 'searching', elo: 9500 },
@@ -372,8 +372,8 @@ test('MongoDB bot recovery and matchmaking integration', { skip: !process.env.TE
     await t.test('the closest rating wins regardless of participant type', async () => {
         await MatchTicketModel.deleteMany({});
         const [requester, fartherPlayer] = await UserModel.create([
-            { name: 'Requester', email: 'rank-requester@example.invalid', password: randomUUID() },
-            { name: 'Farther player', email: 'rank-player@example.invalid', password: randomUUID(), ratings: { blitz: 1160 } },
+            { name: 'Requester', login: 'rank_requester', password: randomUUID() },
+            { name: 'Farther player', login: 'rank_player', password: randomUUID(), ratings: { blitz: 1160 } },
         ]);
         assert.equal((await gameService.findGame(String(fartherPlayer._id), 'blitz')).status, 'searching');
         const bot = await BotModel.create({ name: 'Closer bot', status: 'searching' });
@@ -392,7 +392,7 @@ test('MongoDB bot recovery and matchmaking integration', { skip: !process.env.TE
         await MatchTicketModel.deleteMany({});
         await BotModel.updateMany({ status: 'searching' }, { status: 'disabled' });
         const player = await UserModel.create({
-            name: 'Bullet queue', email: 'queue-bullet@example.invalid', password: randomUUID(), ratings: { bullet: 2000 },
+            name: 'Bullet queue', login: 'queue_bullet', password: randomUUID(), ratings: { bullet: 2000 },
         });
         await gameService.findGame(String(player._id), 'bullet');
         const [first, second] = await BotModel.create([
@@ -428,7 +428,7 @@ test('MongoDB bot recovery and matchmaking integration', { skip: !process.env.TE
     await t.test('legacy ratings start at 1000, separate queues use their preset, and timeout scores once', async () => {
         await MatchTicketModel.deleteMany({});
         const players = await UserModel.create(['A', 'B', 'C'].map(name => ({
-            name, email: `clock-${name}@example.invalid`, password: randomUUID(), elo: 1550,
+            name, login: `clock_${name}`.toLowerCase().replace(/[^a-z0-9_]/g, '_'), password: randomUUID(), elo: 1550,
         })));
         // Simulate records created before the ratings schema was deployed.
         await UserModel.collection.updateMany({ _id: { $in: players.map(player => player._id) } }, {

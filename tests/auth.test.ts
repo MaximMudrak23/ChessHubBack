@@ -1,63 +1,44 @@
+import { CLIENT_ORIGIN, sessionCookie, stubSessionStore, writeHeaders } from './fixtures/session';
+import { browserCors, protectBrowserWrites } from '../src/middleware/browser.middleware';
+import { getSessionId } from '../src/utils/sessionCookie';
+import { SessionModel } from '../src/models/Session.model';
 import assert from 'node:assert/strict';
+import { createHmac, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { after, before, test } from 'node:test';
 import bcrypt from 'bcrypt';
+import mongoose from 'mongoose';
 import express from 'express';
-import jwt from 'jsonwebtoken';
 import authRoutes from '../src/routes/auth.routes';
 import { KeyModel } from '../src/models/Key.model';
-import { PendingRegistrationModel } from '../src/models/PendingRegistration.model';
 import { UserModel } from '../src/models/User.model';
-import { emailService } from '../src/services/email.service';
 
 const app = express();
+app.use(browserCors(CLIENT_ORIGIN));
+app.use(protectBrowserWrites(CLIENT_ORIGIN));
 app.use(express.json());
 app.use('/auth', authRoutes);
 const server = createServer(app);
 let baseURL: string;
-const originalJwtSecret = process.env.JWT_SECRET;
-const originalServerURL = process.env.SERVER_URL;
-const testSecret = 'auth-regression-test-secret';
 const password = 'correct-password';
 const user = {
     _id: '507f1f77bcf86cd799439011',
-    email: 'victim@example.com',
+    login: 'chess_player',
     name: 'Test User',
     password: bcrypt.hashSync(password, 4),
     role: 'user',
 };
 const invite = { _id: 'invite-id', code: 'VALID-INVITE' };
 
-function makePending(overrides: Record<string, unknown> = {}) {
-    return {
-        _id: 'pending-id',
-        email: user.email,
-        password: user.password,
-        keyCode: invite.code,
-        verifyToken: 'unguessable-email-verification-token',
-        verified: false,
-        expiresAt: new Date(Date.now() + 60_000),
-        lastEmailSentAt: undefined as Date | undefined,
-        save: async () => {},
-        ...overrides,
-    };
-}
-
 before(async () => {
-    process.env.JWT_SECRET = testSecret;
-    process.env.SERVER_URL = 'https://backend.example.test';
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     baseURL = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
 
 after(async () => {
-    if (originalJwtSecret === undefined) delete process.env.JWT_SECRET;
-    else process.env.JWT_SECRET = originalJwtSecret;
-    if (originalServerURL === undefined) delete process.env.SERVER_URL;
-    else process.env.SERVER_URL = originalServerURL;
     if (!server.listening) return;
     await new Promise<void>((resolve, reject) => {
         server.close(error => error ? reject(error) : resolve());
@@ -65,103 +46,48 @@ after(async () => {
 });
 
 function assertAuthenticated(result: Awaited<ReturnType<typeof request>>) {
-    const decoded = jwt.verify(result.body.token, testSecret) as jwt.JwtPayload;
-    assert.equal(decoded.userId, user._id);
+    assert.match(result.cookie ?? '', /; HttpOnly/i);
+    assert.match(result.cookie ?? '', /; SameSite=Lax/i);
+    assert.match(result.cookie ?? '', /; Path=\//i);
+    assert.ok(getSessionId(result.cookie?.split(';')[0]));
+    assert.equal('token' in result.body, false);
     assert.equal(result.body.user.id, user._id);
-    assert.equal(result.body.user.email, user.email);
+    assert.equal(result.body.user.login, user.login);
     assert.equal(result.body.user.boardTheme, 'water');
     assert.equal(result.body.user.pieceSet, 'default');
     assert.equal(result.body.user.menuBackground, 'default');
     assert.equal('password' in result.body.user, false);
 }
 
-async function request(path: string, body?: unknown, token?: string) {
+async function request(path: string, body?: unknown, cookie?: string | null, signal?: AbortSignal, headers = writeHeaders) {
     const response = await fetch(`${baseURL}/auth${path}`, {
+        signal,
         method: body === undefined ? 'GET' : 'POST',
         headers: {
             'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            ...headers,
+            ...(cookie ? { Cookie: cookie.split(';')[0] } : {}),
         },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
-    return { status: response.status, body: await response.json() };
-}
-
-test('status never discloses a legacy JWT or private user data to an email-only caller', async t => {
-    const pending = {
-        _id: 'pending-id',
-        email: 'victim@example.com',
-        verified: true,
-        authToken: 'legacy-jwt-that-must-stay-private',
-        expiresAt: new Date(Date.now() + 60_000),
+    return {
+        status: response.status,
+        body: [204, 404].includes(response.status) ? null : await response.json(),
+        cookie: response.headers.get('Set-Cookie'),
+        headers: response.headers,
     };
-    t.mock.method(PendingRegistrationModel, 'findOne', async () => pending);
-    const findUser = t.mock.method(UserModel, 'findOne', async () => ({
-        _id: 'victim-id', email: pending.email, unlockedFrames: ['private-frame'],
-    }));
-    const deletePending = t.mock.method(PendingRegistrationModel, 'deleteOne', async () => ({}));
-
-    for (let attempt = 0; attempt < 2; attempt++) {
-        const result = await request('/register/status?email=victim%40example.com');
-        assert.equal(result.status, 200);
-        assert.deepEqual(result.body, { verified: true });
-    }
-    assert.equal(findUser.mock.callCount(), 0);
-    assert.equal(deletePending.mock.callCount(), 0);
-});
-
-for (const [name, pending] of [
-    ['unknown', null],
-    ['unverified', makePending()],
-    ['expired', makePending({ verified: true, expiresAt: new Date(0) })],
-] as const) {
-    test(`status returns only verified=false for an ${name} registration`, async t => {
-        t.mock.method(PendingRegistrationModel, 'findOne', async () => pending);
-        const result = await request('/register/status?email=victim%40example.com');
-        assert.equal(result.status, 200);
-        assert.deepEqual(result.body, { verified: false });
-    });
 }
 
-test('status works for verified registrations without a stored JWT', async t => {
-    t.mock.method(PendingRegistrationModel, 'findOne', async () => makePending({ verified: true }));
-    assert.deepEqual(await request('/register/status?email=victim%40example.com'), {
-        status: 200, body: { verified: true },
-    });
-});
-
-test('status rejects missing, blank and repeated email values before querying MongoDB', async t => {
-    const findPending = t.mock.method(PendingRegistrationModel, 'findOne', async () => null);
-    for (const query of ['', '?email=', '?email=%20', '?email=a&email=b', '?email[$ne]=x']) {
-        const result = await request(`/register/status${query}`);
-        assert.equal(result.status, 400);
-        assert.equal('token' in result.body, false);
-    }
-    assert.equal(findPending.mock.callCount(), 0);
-});
-
-test('status database failures do not disclose secrets', async t => {
-    t.mock.method(console, 'log', () => {});
-    t.mock.method(PendingRegistrationModel, 'findOne', async () => {
-        throw new Error('private database error');
-    });
-    assert.deepEqual(await request('/register/status?email=victim%40example.com'), {
-        status: 500, body: { message: 'Server error' },
-    });
-});
-
-for (const endpoint of ['/login', '/register', '/register/start', '/register/resend']) {
+for (const endpoint of ['/login', '/register']) {
     test(`${endpoint} rejects invalid field types and MongoDB selectors`, async t => {
         const findUser = t.mock.method(UserModel, 'findOne', async () => null);
         const findKey = t.mock.method(KeyModel, 'findOne', async () => null);
-        const findPending = t.mock.method(PendingRegistrationModel, 'findOne', async () => null);
-        const fields = endpoint === '/register/resend' ? ['email']
-            : endpoint === '/login' ? ['email', 'password'] : ['email', 'password', 'key'];
+        const fields = endpoint === '/login' ? ['login', 'password'] : ['login', 'password', 'key'];
         for (const field of fields) {
-            for (const value of [{ $ne: null }, ['victim@example.com'], 42, null, '', '   ']) {
-                if (field === 'password' && value === '   ') continue;
+            for (const value of [{ $ne: null }, ['chess_player'], 42, null, '', '   ']) {
+                if (endpoint === '/login' && field === 'password' && value === '   ') continue;
                 const result = await request(endpoint, {
-                    email: user.email, password, key: invite.code, [field]: value,
+                    login: user.login, password, key: invite.code, [field]: value,
                 });
                 assert.equal(result.status, 400, `${field}=${JSON.stringify(value)}`);
                 assert.equal('token' in result.body, false);
@@ -170,217 +96,219 @@ for (const endpoint of ['/login', '/register', '/register/start', '/register/res
         assert.equal((await request(endpoint, {})).status, 400);
         assert.equal(findUser.mock.callCount(), 0);
         assert.equal(findKey.mock.callCount(), 0);
-        assert.equal(findPending.mock.callCount(), 0);
     });
 }
 
-test('login requires the correct password and returns a usable JWT for that user', async t => {
+test('login requires the correct password and returns a usable HttpOnly cookie for that user', async t => {
+    stubSessionStore(t);
     t.mock.method(UserModel, 'findOne', async (query: unknown) => {
-        assert.deepEqual(query, { email: user.email });
+        assert.deepEqual(query, { login: user.login });
         return user;
     });
     t.mock.method(UserModel, 'findById', async (id: unknown) => {
         assert.equal(id, user._id);
         return user;
     });
-    const result = await request('/login', { email: user.email, password });
+    const result = await request('/login', { login: '  CHESS_Player ', password });
     assert.equal(result.status, 200);
     assertAuthenticated(result);
-    const profile = await request('/me', undefined, result.body.token);
+    const profile = await request('/me', undefined, result.cookie);
     assert.equal(profile.status, 200);
     assert.equal(profile.body.user.id, user._id);
     assert.equal('password' in profile.body.user, false);
 });
 
-test('login never issues a JWT for an incorrect password or unknown user', async t => {
+test('login never issues a cookie for an incorrect password or unknown user', async t => {
     t.mock.method(console, 'log', () => {});
-    t.mock.method(UserModel, 'findOne', async (query: { email: string }) =>
-        query.email === user.email ? user : null);
-    for (const [email, suppliedPassword, status] of [
-        [user.email, 'wrong-password', 401],
-        ['unknown@example.com', password, 404],
+    t.mock.method(UserModel, 'findOne', async (query: { login: string }) =>
+        query.login === user.login ? user : null);
+    for (const [login, suppliedPassword, status] of [
+        [user.login, 'wrong-password', 401],
+        ['unknown_player', password, 401],
     ] as const) {
-        const result = await request('/login', { email, password: suppliedPassword });
+        const result = await request('/login', { login, password: suppliedPassword });
         assert.equal(result.status, status);
         assert.equal('token' in result.body, false);
         assert.equal('user' in result.body, false);
+        assert.equal(result.cookie, null);
     }
 });
 
 test('login preserves existing password handling, including whitespace passwords', async t => {
+    stubSessionStore(t);
     const whitespacePassword = '   ';
     t.mock.method(UserModel, 'findOne', async () => ({
         ...user, password: await bcrypt.hash(whitespacePassword, 4),
     }));
-    const result = await request('/login', { email: user.email, password: whitespacePassword });
+    const result = await request('/login', { login: user.login, password: whitespacePassword });
     assert.equal(result.status, 200);
     assertAuthenticated(result);
 });
 
-test('/me rejects missing, malformed and forged JWTs before reading user data', async t => {
+test('/me rejects missing, malformed, unknown and expired cookies, and rejects legacy Bearer JWTs', async t => {
+    stubSessionStore(t);
     const findUser = t.mock.method(UserModel, 'findById', async () => user);
-    const forged = jwt.sign({ userId: user._id }, 'attacker-secret');
-    for (const token of [undefined, 'malformed', forged]) {
-        const result = await request('/me', undefined, token);
+    for (const cookie of [undefined, 'chesshub_session=malformed', 'chesshub_session=' + 'A'.repeat(43), sessionCookie(user._id, -1)]) {
+        const result = await request('/me', undefined, cookie);
         assert.equal(result.status, 401);
         assert.equal('user' in result.body, false);
-        assert.equal('token' in result.body, false);
+    }
+    const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
+    const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ userId: user._id })}`;
+    const signature = createHmac('sha256', 'legacy-test-key').update(unsigned).digest('base64url');
+    const response = await fetch(`${baseURL}/auth/me`, { headers: { Authorization: `Bearer ${unsigned}.${signature}` } });
+    assert.equal(response.status, 401);
+    assert.equal(findUser.mock.callCount(), 0);
+});
+
+test('login blocks untrusted origins, missing proof headers and login CSRF', async t => {
+    const findUser = t.mock.method(UserModel, 'findOne', async () => user);
+    for (const headers of [{}, { Origin: CLIENT_ORIGIN }, { ...writeHeaders, Origin: 'https://other.example' }]) {
+        const result = await request('/login', { login: user.login, password }, null, undefined, headers as typeof writeHeaders);
+        assert.equal(result.status, 403);
+        assert.equal(result.cookie, null);
     }
     assert.equal(findUser.mock.callCount(), 0);
 });
 
-for (const endpoint of ['/register', '/register/start']) {
-    test(`${endpoint} refuses to issue an existing user's JWT`, async t => {
-        t.mock.method(console, 'log', () => {});
-        t.mock.method(KeyModel, 'findOne', async () => invite);
-        t.mock.method(UserModel, 'findOne', async () => user);
-        const createUser = t.mock.method(UserModel, 'create', async () => user);
-        const result = await request(endpoint, { email: user.email, password: 'attacker-password', key: invite.code });
-        assert.equal(result.status, 409);
-        assert.equal('token' in result.body, false);
-        assert.equal('user' in result.body, false);
-        assert.equal(createUser.mock.callCount(), 0);
-    });
-
-    test(`${endpoint} rejects invalid invites`, async t => {
-        t.mock.method(console, 'log', () => {});
-        t.mock.method(KeyModel, 'findOne', async () => null);
-        const result = await request(endpoint, { email: user.email, password, key: 'INVALID' });
-        assert.equal(result.status, 400);
-        assert.equal('token' in result.body, false);
-    });
-
-    test(`${endpoint} creates a new account with a hashed password (email disabled)`, async t => {
-        t.mock.method(emailService, 'isEnabled', () => false);
-        t.mock.method(KeyModel, 'findOne', async () => invite);
-        t.mock.method(UserModel, 'findOne', async () => null);
-        t.mock.method(UserModel, 'create', async (data: { email: string; password: string }) => {
-            assert.equal(data.email, user.email);
-            assert.notEqual(data.password, password);
-            assert.equal(await bcrypt.compare(password, data.password), true);
-            return { ...user, ...data };
-        });
-        const deleteKey = t.mock.method(KeyModel, 'deleteOne', async () => ({}));
-        const result = await request(endpoint, { email: user.email, password, key: invite.code });
-        assert.equal(result.status, 201);
-        assertAuthenticated(result);
-        assert.deepEqual(deleteKey.mock.calls[0].arguments, [{ _id: invite._id }]);
-    });
-}
-
-for (const [name, pending] of [
-    ['unknown', null],
-    ['expired', makePending({ expiresAt: new Date(0) })],
-    ['already used', makePending({ verified: true })],
-] as const) {
-    test(`verification rejects an ${name} email token without creating a user or JWT`, async t => {
-        t.mock.method(console, 'log', () => {});
-        t.mock.method(PendingRegistrationModel, 'findOne', async () => pending);
-        const findUser = t.mock.method(UserModel, 'findOne', async () => null);
-        const createUser = t.mock.method(UserModel, 'create', async () => user);
-        const result = await request('/register/verify/invalid-or-expired-token');
-        assert.equal(result.status, 400);
-        assert.equal('token' in result.body, false);
-        assert.equal(findUser.mock.callCount(), 0);
-        assert.equal(createUser.mock.callCount(), 0);
-    });
-}
-
-for (const [name, existingUser, existingKey, status] of [
-    ['existing account', user, invite, 409],
-    ['invalid invite', null, null, 400],
-] as const) {
-    test(`verification rejects an ${name} without issuing JWTs`, async t => {
-        t.mock.method(console, 'log', () => {});
-        t.mock.method(PendingRegistrationModel, 'findOne', async () => makePending());
-        t.mock.method(UserModel, 'findOne', async () => existingUser);
-        t.mock.method(KeyModel, 'findOne', async () => existingKey);
-        const createUser = t.mock.method(UserModel, 'create', async () => user);
-        const result = await request('/register/verify/unguessable-email-verification-token');
-        assert.equal(result.status, status);
-        assert.equal('token' in result.body, false);
-        assert.equal(createUser.mock.callCount(), 0);
-    });
-}
-
-test('email registration, verification, status polling and password login work without storing a JWT', async t => {
-    let pending: ReturnType<typeof makePending> | null = null;
-    let createdUser: typeof user | null = null;
-    const sent: { to: string; link: string }[] = [];
-    t.mock.method(console, 'log', () => {});
-    t.mock.method(emailService, 'isEnabled', () => true);
-    t.mock.method(emailService, 'sendVerificationEmail', async (to: string, link: string) => {
-        sent.push({ to, link });
-    });
-    t.mock.method(KeyModel, 'findOne', async () => invite);
-    t.mock.method(KeyModel, 'deleteOne', async () => ({}));
-    t.mock.method(UserModel, 'findOne', async () => createdUser);
-    t.mock.method(UserModel, 'create', async (data: { email: string; password: string }) => {
-        createdUser = { ...user, ...data };
-        return createdUser;
-    });
-    t.mock.method(PendingRegistrationModel, 'findOneAndUpdate', async (_query: unknown, data: Record<string, unknown>) => {
-        pending = makePending(data);
-        return pending;
-    });
-    t.mock.method(PendingRegistrationModel, 'updateOne', async () => ({}));
-    t.mock.method(PendingRegistrationModel, 'findOne', async (query: { email?: string; verifyToken?: string }) => {
-        if (pending && (query.email === pending.email || query.verifyToken === pending.verifyToken)) return pending;
-        return null;
-    });
-
-    const start = await request('/register/start', { email: user.email, password, key: invite.code });
-    assert.deepEqual(start, { status: 200, body: { message: 'Verification email sent' } });
-    const registration = pending!;
-    assert.equal(await bcrypt.compare(password, registration.password), true);
-    assert.match(registration.verifyToken, /^[a-f0-9]{64}$/);
-    assert.equal('authToken' in registration, false);
-    assert.deepEqual(sent, [{
-        to: user.email,
-        link: `${process.env.SERVER_URL}/auth/register/verify/${registration.verifyToken}`,
-    }]);
-    assert.deepEqual((await request(`/register/status?email=${user.email}`)).body, { verified: false });
-
-    const verify = await request(`/register/verify/${registration.verifyToken}`);
-    assert.equal(verify.status, 200);
-    assertAuthenticated(verify);
-    assert.equal(registration.verified, true);
-    assert.equal('authToken' in registration, false);
-    assert.deepEqual((await request(`/register/status?email=${user.email}`)).body, { verified: true });
-    const replay = await request(`/register/verify/${registration.verifyToken}`);
-    assert.equal(replay.status, 400);
-    assert.equal('token' in replay.body, false);
-    const login = await request('/login', { email: user.email, password });
-    assert.equal(login.status, 200);
-    assertAuthenticated(login);
+test('signing in replaces the cookie and revokes the previous session', async t => {
+    const { issued } = stubSessionStore(t);
+    t.mock.method(mongoose.connection, 'transaction', async callback => callback({}));
+    t.mock.method(UserModel, 'findOne', async () => user);
+    t.mock.method(UserModel, 'findById', async () => user);
+    const credentials = { login: user.login, password };
+    const first = await request('/login', credentials);
+    const second = await request('/login', credentials, first.cookie);
+    assert.equal(first.status, 200);
+    assert.equal(second.status, 200);
+    assert.notEqual(first.cookie, second.cookie);
+    assert.equal(issued.size, 1);
+    assert.equal((await request('/me', undefined, first.cookie)).status, 401);
+    assert.equal((await request('/me', undefined, second.cookie)).status, 200);
 });
 
-test('resend sends only an email link and never returns a JWT', async t => {
-    const pending = makePending();
-    t.mock.method(PendingRegistrationModel, 'findOne', async () => pending);
-    const sendEmail = t.mock.method(emailService, 'sendVerificationEmail', async () => {});
-    const result = await request('/register/resend', { email: user.email });
-    assert.deepEqual(result, { status: 200, body: { message: 'Verification email resent' } });
-    assert.deepEqual(sendEmail.mock.calls[0].arguments, [
-        user.email, `${process.env.SERVER_URL}/auth/register/verify/${pending.verifyToken}`,
-    ]);
-    assert.ok(pending.lastEmailSentAt instanceof Date);
+test('logout clears the cookie and revokes its server-side session', async t => {
+    const { issued } = stubSessionStore(t);
+    t.mock.method(UserModel, 'findOne', async () => user);
+    const signedIn = await request('/login', { login: user.login, password });
+    assert.equal(signedIn.status, 200);
+    const id = getSessionId(signedIn.cookie?.split(';')[0]);
+    assert.ok(id && issued.has(id));
+    assert.ok(issued.get(id)!.expiresAt.getTime() > Date.now() + 6 * 24 * 60 * 60 * 1000);
+    const rejected = await request('/logout', {}, signedIn.cookie, undefined, {
+        ...writeHeaders, Origin: 'https://other.example',
+    });
+    assert.equal(rejected.status, 403);
+    assert.ok(issued.has(id));
+    const signedOut = await request('/logout', {}, signedIn.cookie);
+    assert.equal(signedOut.status, 204);
+    assert.match(signedOut.cookie ?? '', /chesshub_session=; Path=\//);
+    assert.equal(issued.has(id), false);
+    assert.equal((await request('/me', undefined, signedIn.cookie)).status, 401);
 });
 
-for (const [name, pending, status] of [
-    ['unknown', null, 404],
-    ['expired', makePending({ expiresAt: new Date(0) }), 404],
-    ['cooldown', makePending({ lastEmailSentAt: new Date() }), 429],
-    ['verified', makePending({ verified: true, authToken: 'legacy-private-jwt' }), 200],
-] as const) {
-    test(`resend handles ${name} registrations without returning JWTs or sending email`, async t => {
-        t.mock.method(console, 'log', () => {});
-        t.mock.method(PendingRegistrationModel, 'findOne', async () => pending);
-        const sendEmail = t.mock.method(emailService, 'sendVerificationEmail', async () => {});
-        const result = await request('/register/resend', { email: user.email });
-        assert.equal(result.status, status);
-        assert.equal('token' in result.body, false);
-        assert.equal('user' in result.body, false);
-        assert.equal(sendEmail.mock.callCount(), 0);
+test('registration creates a normalized login and consumes the invite in the same transaction', async t => {
+    stubSessionStore(t);
+    const session = {};
+    t.mock.method(mongoose.connection, 'transaction', async callback => callback(session));
+    t.mock.method(KeyModel, 'exists', async () => ({ _id: invite._id }));
+    t.mock.method(KeyModel, 'findOneAndDelete', async (filter, options) => {
+        assert.deepEqual(filter, { code: invite.code });
+        assert.equal(options.session, session);
+        return invite;
     });
-}
+    t.mock.method(UserModel.prototype, 'save', async function (this: InstanceType<typeof UserModel>, options) {
+        assert.equal(options.session, session);
+        assert.equal(this.login, user.login);
+        assert.notEqual(this.password, password);
+        assert.equal(await bcrypt.compare(password, this.password), true);
+        return new UserModel({ ...this.toObject(), _id: user._id });
+    });
+
+    const result = await request('/register', { login: ' CHESS_Player ', password, key: invite.code });
+    assert.equal(result.status, 201);
+    assertAuthenticated(result);
+    assert.equal('email' in result.body.user, false);
+});
+
+test('registration rejects a missing or already consumed invite', async t => {
+    t.mock.method(mongoose.connection, 'transaction', async callback => callback({}));
+    t.mock.method(KeyModel, 'exists', async ({ code }) => code === invite.code ? invite : null);
+    t.mock.method(KeyModel, 'findOneAndDelete', async () => null);
+    const save = t.mock.method(UserModel.prototype, 'save', async () => user);
+
+    for (const key of ['INVALID', invite.code]) {
+        const result = await request('/register', { login: user.login, password, key });
+        assert.equal(result.status, 400);
+        assert.deepEqual(result.body, { message: 'Invalid invite key' });
+    }
+    assert.equal(save.mock.callCount(), 0);
+});
+
+test('concurrent registrations with one invite create exactly one account', {
+    skip: !process.env.TEST_MONGO_URI,
+    timeout: 15_000,
+}, async t => {
+    const dbName = `chesshub_test_auth_${randomUUID().replaceAll('-', '')}`;
+    await mongoose.connect(process.env.TEST_MONGO_URI!, { dbName, serverSelectionTimeoutMS: 5000 });
+    t.after(async () => {
+        assert.equal(mongoose.connection.name, dbName);
+        try { await mongoose.connection.dropDatabase(); }
+        finally { await mongoose.disconnect(); }
+    });
+    await Promise.all([KeyModel.init(), UserModel.init(), SessionModel.init()]);
+    await KeyModel.create({ code: invite.code });
+
+    // Both requests must see the active invite before either can consume it.
+    const exists = KeyModel.exists.bind(KeyModel);
+    const bothChecked = Promise.withResolvers<void>();
+    let checks = 0;
+    t.signal.addEventListener('abort', () => bothChecked.resolve(), { once: true });
+    t.mock.method(KeyModel, 'exists', async (filter: Parameters<typeof KeyModel.exists>[0]) => {
+        const found = await exists(filter);
+        assert.ok(found);
+        if (++checks === 2) bothChecked.resolve();
+        await bothChecked.promise;
+        return found;
+    });
+
+    const results = await Promise.all(['first_player', 'second_player'].map(login =>
+        request('/register', { login, password, key: invite.code }, undefined, t.signal),
+    ));
+
+    assert.deepEqual(results.map(result => result.status).sort(), [201, 400]);
+    assert.deepEqual(results.find(result => result.status === 400)?.body, { message: 'Invalid invite key' });
+    const saved = await UserModel.find().select('login').lean();
+    assert.equal(saved.length, 1);
+    const winner = results.find(result => result.status === 201)!;
+    assert.equal(winner.body.user.login, saved[0].login);
+    const session = await SessionModel.findById(getSessionId(winner.cookie?.split(';')[0])).lean();
+    assert.equal(String(session?.userId), String(saved[0]._id));
+    assert.equal(await SessionModel.countDocuments(), 1);
+    assert.equal((await request('/me', undefined, winner.cookie)).status, 200);
+    assert.equal(await KeyModel.countDocuments({ code: invite.code }), 0);
+});
+
+test('registration rejects duplicate logins without issuing a session', async t => {
+    t.mock.method(mongoose.connection, 'transaction', async callback => callback({}));
+    t.mock.method(KeyModel, 'exists', async () => invite);
+    t.mock.method(KeyModel, 'findOneAndDelete', async () => invite);
+    t.mock.method(UserModel.prototype, 'save', async () => {
+        throw Object.assign(new Error('duplicate key'), { code: 11000, keyPattern: { login: 1 } });
+    });
+
+    const result = await request('/register', { login: user.login, password, key: invite.code });
+    assert.equal(result.status, 409);
+    assert.deepEqual(result.body, { message: 'Login already taken' });
+});
+
+test('mail-only registration routes are removed', async () => {
+    for (const [path, body] of [
+        ['/register/start', {}],
+        ['/register/resend', {}],
+        ['/register/status', undefined],
+        ['/register/verify/expired', undefined],
+    ] as const) {
+        assert.equal((await request(path, body)).status, 404);
+    }
+});

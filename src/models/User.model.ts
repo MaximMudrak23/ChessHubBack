@@ -1,5 +1,6 @@
 import { ratingsSchema } from './ratings.schema';
 import mongoose from 'mongoose';
+import { LOGIN_PATTERN } from '../utils/login';
 import { isAppearanceId, normalizeMenuBackground } from '../utils/appearance';
 import {
     ANNOTATION_CLEAR_MODES,
@@ -95,12 +96,13 @@ const userSchema = new mongoose.Schema({
         maxlength: 24,
     },
 
-    email: {
+    login: {
         type: String,
         required: true,
         unique: true,
         trim: true,
         lowercase: true,
+        match: LOGIN_PATTERN,
     },
 
     password: {

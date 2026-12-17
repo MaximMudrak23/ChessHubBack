@@ -1,47 +1,46 @@
+import { protectBrowserWrites } from '../src/middleware/browser.middleware';
+import { sessionCookie, stubSessionStore, CLIENT_ORIGIN, writeHeaders } from './fixtures/session';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { after, before, test } from 'node:test';
+import { after, before, beforeEach, test } from 'node:test';
 import bcrypt from 'bcrypt';
 import express from 'express';
-import jwt from 'jsonwebtoken';
 import authRoutes from '../src/routes/auth.routes';
 import userRoutes from '../src/routes/user.routes';
 import { getPrivateUserDTO, getSelfUserDTO } from '../src/dtos/user.dto';
 import { UserModel } from '../src/models/User.model';
 
 const app = express();
+app.use(protectBrowserWrites(CLIENT_ORIGIN));
 app.use(express.json());
 app.use('/auth', authRoutes);
 app.use('/users', userRoutes);
 const server = createServer(app);
 let baseURL: string;
-const originalJwtSecret = process.env.JWT_SECRET;
-const secret = 'appearance-test-secret';
 const userID = '507f1f77bcf86cd799439011';
 const otherUserID = '507f1f77bcf86cd799439012';
 const password = 'correct-password';
 const account = {
     _id: userID,
     name: 'Appearance User',
-    email: 'appearance@example.test',
+    login: 'appearance',
     password: bcrypt.hashSync(password, 4),
 };
 const defaults = { boardTheme: 'water', pieceSet: 'default', menuBackground: 'default' };
 const appearance = { boardTheme: 'New-board_2', pieceSet: 'new_set-3', menuBackground: 'new-background_4' };
-const token = jwt.sign({ userId: userID }, secret);
+const token = sessionCookie(userID);
+
+beforeEach(t => { stubSessionStore(t); });
 
 before(async () => {
-    process.env.JWT_SECRET = secret;
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     baseURL = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
 
 after(async () => {
-    if (originalJwtSecret === undefined) delete process.env.JWT_SECRET;
-    else process.env.JWT_SECRET = originalJwtSecret;
     if (!server.listening) return;
     await new Promise<void>((resolve, reject) => {
         server.close(error => error ? reject(error) : resolve());
@@ -52,8 +51,8 @@ async function request(path: string, method = 'PATCH', body?: unknown, authToken
     const response = await fetch(`${baseURL}${path}`, {
         method,
         headers: {
-            'Content-Type': 'application/json',
-            ...(authToken === null ? {} : { Authorization: `Bearer ${authToken}` }),
+            ...writeHeaders, 'Content-Type': 'application/json',
+            ...(authToken === null ? {} : { Cookie: authToken }),
         },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
@@ -89,14 +88,14 @@ test('the model accepts new IDs and normalizes legacy background filenames on wr
 
 test('appearance saves all fields in one write for the token owner and survives login, me and profile updates', async t => {
     let stored = new UserModel(account).toObject();
-    const otherUser = new UserModel({ ...account, _id: otherUserID, email: 'other@example.test' }).toObject();
+    const otherUser = new UserModel({ ...account, _id: otherUserID, login: 'other' }).toObject();
     const originalOtherUser = JSON.stringify(otherUser);
     t.mock.method(UserModel, 'findById', async (id: unknown) => {
         assert.equal(id, userID);
         return UserModel.hydrate(stored);
     });
     t.mock.method(UserModel, 'findOne', async (filter: unknown) => {
-        assert.deepEqual(filter, { email: account.email });
+        assert.deepEqual(filter, { login: account.login });
         return UserModel.hydrate(stored);
     });
     const write = t.mock.method(UserModel.collection, 'findOneAndUpdate', async (filter: any, update: any, options: any) => {
@@ -114,7 +113,7 @@ test('appearance saves all fields in one write for the token owner and survives 
     });
 
     const result = await request('/users/appearance', 'PATCH', {
-        ...appearance, userId: otherUserID, _id: otherUserID, role: 'admin', email: 'changed@example.test',
+        ...appearance, userId: otherUserID, _id: otherUserID, role: 'admin', login: 'changed',
     });
     assert.equal(result.status, 200);
     assert.equal(result.body.message, 'Appearance updated');
@@ -122,7 +121,7 @@ test('appearance saves all fields in one write for the token owner and survives 
     assert.deepEqual(result.body.user, JSON.parse(JSON.stringify(getSelfUserDTO(UserModel.hydrate(stored)))));
     assert.equal(result.body.user.id, userID);
     assert.equal(result.body.user.role, 'user');
-    assert.equal(result.body.user.email, account.email);
+    assert.equal(result.body.user.login, account.login);
     assert.equal('password' in result.body.user, false);
     assert.equal(write.mock.callCount(), 1);
     const update = (write.mock.calls[0].arguments as any[])[1].$set;
@@ -132,7 +131,7 @@ test('appearance saves all fields in one write for the token owner and survives 
     }
     assert.equal(JSON.stringify(otherUser), originalOtherUser);
 
-    const login = await request('/auth/login', 'POST', { email: account.email, password }, null);
+    const login = await request('/auth/login', 'POST', { login: account.login, password }, null);
     assert.equal(login.status, 200);
     assertAppearance(login.body.user, appearance);
     const me = await request('/auth/me', 'GET', undefined, login.body.token);
@@ -197,7 +196,7 @@ for (const background of ['default.jpg', 'dark-mac.jpg']) {
         });
         assertAppearance(getPrivateUserDTO({ ...account, menuBackground: background }), expected);
         assertAppearance(getSelfUserDTO({ ...account, menuBackground: background }), expected);
-        const login = await request('/auth/login', 'POST', { email: account.email, password }, null);
+        const login = await request('/auth/login', 'POST', { login: account.login, password }, null);
         assert.equal(login.status, 200);
         assertAppearance(login.body.user, expected);
         const me = await request('/auth/me', 'GET');
@@ -241,12 +240,12 @@ test('ID format accepts lengths 1 and 64 and arbitrary future IDs', async t => {
     }
 });
 
-test('missing, invalid, expired and forged tokens cannot read or change appearance', async t => {
+test('missing, invalid and expired sessions cannot read or change appearance', async t => {
     const findUser = t.mock.method(UserModel, 'findById', async () => new UserModel(account));
     const write = t.mock.method(UserModel.collection, 'findOneAndUpdate', async () => ({}));
     const tokens = [
-        null, 'invalid', jwt.sign({ userId: userID }, 'wrong-secret'),
-        jwt.sign({ userId: userID }, secret, { expiresIn: -1 }), jwt.sign({}, secret),
+        null, 'invalid', 'chesshub_session=invalid',
+        sessionCookie(userID, -1), 'chesshub_session=malformed',
     ];
     for (const authToken of tokens) {
         const result = await request('/users/appearance', 'PATCH', defaults, authToken);

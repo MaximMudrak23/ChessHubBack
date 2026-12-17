@@ -1,5 +1,4 @@
 import express from 'express';
-import cors from 'cors';
 import dotenv from 'dotenv';
 import path from 'node:path';
 import { createServer } from 'node:http';
@@ -10,7 +9,11 @@ import playerRoutes from './routes/player.routes';
 import adminRoutes from './routes/admin.routes';
 import gameRoutes from './routes/game.routes';
 
+import { getClientOrigin } from './config/session';
+import { browserCors, protectBrowserWrites } from './middleware/browser.middleware';
+import { SessionModel } from './models/Session.model';
 import { connectDB } from './config/db';
+import { UserModel } from './models/User.model';
 import { gameClockService } from './services/gameClock.service';
 import { botWorkerService } from './services/botWorker.service';
 import { botQueueService } from './services/botQueue.service';
@@ -21,7 +24,9 @@ dotenv.config();
 const app = express();
 const server = createServer(app);
 
-app.use(cors());
+const clientOrigin = getClientOrigin();
+app.use(browserCors(clientOrigin));
+app.use(protectBrowserWrites(clientOrigin));
 app.use(express.json());
 
 app.use('/uploads', express.static(path.join(process.cwd(), 'uploads')));
@@ -41,8 +46,9 @@ app.get('/', (_, res) => {
 async function start() {
     try {
         await connectDB();
+        await Promise.all([UserModel.init(), SessionModel.init()]);
 
-        initSocket(server);
+        initSocket(server, clientOrigin);
 
         const PORT = process.env.PORT || 3000;
         server.listen(PORT, () => {

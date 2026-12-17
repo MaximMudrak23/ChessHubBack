@@ -2,6 +2,33 @@ import { Request, Response } from 'express';
 import { AuthRequest } from '../middleware/auth.middleware';
 import { authService } from '../services/auth.service';
 import { userService } from '../services/user.service';
+import { parseLogin } from '../utils/login';
+
+import { clearSessionCookie, getSessionId, setSessionCookie } from '../utils/sessionCookie';
+import { EXPECTED_USER_HEADER } from '../config/session';
+import { findActiveSession, revokeSession } from '../services/session.service';
+import { disconnectSession } from '../socket/socket';
+
+export async function logout(req: Request, res: Response) {
+    try {
+        const id = getSessionId(req.headers.cookie);
+        const expectedUser = req.get(EXPECTED_USER_HEADER);
+        if (id && expectedUser) {
+            const session = await findActiveSession(id);
+            if (session && String(session.userId) !== expectedUser) {
+                return res.status(401).json({ message: 'Unauthorized' });
+            }
+        }
+        if (id) {
+            await revokeSession(id);
+            disconnectSession(id);
+        }
+        clearSessionCookie(res);
+        return res.sendStatus(204);
+    } catch {
+        return res.status(500).json({ message: 'Unable to end the session' });
+    }
+}
 
 function isNonEmptyString(value: unknown): value is string {
     return typeof value === 'string' && value.trim().length > 0;
@@ -9,29 +36,31 @@ function isNonEmptyString(value: unknown): value is string {
 
 export async function register(req: Request, res: Response) {
     try {
-        const { email, password, key } = req.body ?? {};
+        const { login: value, password, key } = req.body ?? {};
+        const login = parseLogin(value);
 
-        if (!isNonEmptyString(email) || typeof password !== 'string' || !password || !isNonEmptyString(key)) {
+        if (!login || typeof password !== 'string' || !password.trim() ||
+            Buffer.byteLength(password, 'utf8') > 72 || !isNonEmptyString(key)) {
             return res.status(400).json({
-                message: 'Email, password or key is missing',
+                message: 'Enter a login (3–24 letters, digits or underscores), a password up to 72 bytes and an invite key',
             });
         }
 
-        const result = await authService.register(email, password, key);
+        const previousId = getSessionId(req.headers.cookie);
+        const result = await authService.register(login, password, key.trim(), previousId ?? undefined);
 
+        if (previousId) disconnectSession(previousId);
+        setSessionCookie(res, result.session);
         return res.status(201).json({
             message: 'User created',
-            token: result.token,
             user: result.user,
         });
     } catch (error: any) {
-        console.log('REGISTER ERROR:', error);
-
         if (error.message === 'INVALID KEY') {
             return res.status(400).json({ message: 'Invalid invite key' });
         }
-        if (error.message === 'USER EXISTS') {
-            return res.status(409).json({ message: 'User with this email already exists' });
+        if (error.code === 11000 && error.keyPattern?.login === 1) {
+            return res.status(409).json({ message: 'Login already taken' });
         }
 
         return res.status(500).json({ message: 'Server error' });
@@ -40,29 +69,27 @@ export async function register(req: Request, res: Response) {
 
 export async function login(req: Request, res: Response) {
     try {
-        const { email, password } = req.body ?? {};
+        const { login: value, password } = req.body ?? {};
+        const login = parseLogin(value);
 
-        if (!isNonEmptyString(email) || typeof password !== 'string' || !password) {
+        if (!login || typeof password !== 'string' || !password) {
             return res.status(400).json({
-                message: 'Email or password is missing',
+                message: 'Enter a valid login and password',
             });
         }
 
-        const result = await authService.login(email, password);
+        const previousId = getSessionId(req.headers.cookie);
+        const result = await authService.login(login, password, previousId ?? undefined);
 
+        if (previousId) disconnectSession(previousId);
+        setSessionCookie(res, result.session);
         return res.status(200).json({
             message: 'Login success',
-            token: result.token,
             user: result.user,
         });
     } catch (error: any) {
-        console.log('Login error:', error);
-
-        if (error.message === 'USER NOT FOUND') {
-            return res.status(404).json({ message: 'User not found' });
-        }
-        if (error.message === 'INVALID PASSWORD') {
-            return res.status(401).json({ message: 'Invalid password' });
+        if (error.message === 'INVALID CREDENTIALS') {
+            return res.status(401).json({ message: 'Invalid login or password' });
         }
 
         return res.status(500).json({ message: 'Server error' });
@@ -94,120 +121,5 @@ export async function me(req: AuthRequest, res: Response) {
         return res.status(500).json({
             message: 'Server error',
         });
-    }
-}
-
-export async function startRegister(req: Request, res: Response) {
-    try {
-        const { email, password, key } = req.body ?? {};
-
-        if (!isNonEmptyString(email) || typeof password !== 'string' || !password || !isNonEmptyString(key)) {
-            return res.status(400).json({
-                message: 'Email, password or key is missing',
-            });
-        }
-
-        const result = await authService.startRegister(email, password, key);
-
-        if (result !== true) {
-            return res.status(201).json({
-                message: 'User created',
-                token: result.token,
-                user: result.user,
-            });
-        }
-
-        return res.status(200).json({
-            message: 'Verification email sent',
-        });
-    } catch (error: any) {
-        console.log('START REGISTER ERROR:', error);
-
-        if (error.message === 'INVALID KEY') {
-            return res.status(400).json({ message: 'Invalid invite key' });
-        }
-
-        if (error.message === 'USER EXISTS') {
-            return res.status(409).json({ message: 'User with this email already exists' });
-        }
-
-        return res.status(500).json({ message: 'Server error' });
-    }
-}
-
-export async function verifyRegister(req: Request, res: Response) {
-    try {
-        const token = req.params.token;
-
-        if (!isNonEmptyString(token)) {
-            return res.status(400).json({ message: 'Verification token is missing' });
-        }
-
-        const result = await authService.verifyRegister(token);
-
-        return res.status(200).json({
-            message: 'Registration verified',
-            token: result.token,
-            user: result.user,
-        });
-    } catch (error: any) {
-        console.log('VERIFY REGISTER ERROR:', error);
-
-        if (error.message === 'INVALID VERIFY TOKEN') {
-            return res.status(400).json({ message: 'Invalid or expired verification link' });
-        }
-
-        if (error.message === 'USER EXISTS') {
-            return res.status(409).json({ message: 'User with this email already exists' });
-        }
-
-        if (error.message === 'INVALID KEY') {
-            return res.status(400).json({ message: 'Invalid invite key' });
-        }
-
-        return res.status(500).json({ message: 'Server error' });
-    }
-}
-
-export async function getRegisterStatus(req: Request, res: Response) {
-    try {
-        const email = req.query.email;
-
-        if (!isNonEmptyString(email)) {
-            return res.status(400).json({ message: 'Email is missing' });
-        }
-
-        const result = await authService.getRegisterStatus(email);
-
-        return res.status(200).json(result);
-    } catch (error) {
-        console.log('GET REGISTER STATUS ERROR:', error);
-        return res.status(500).json({ message: 'Server error' });
-    }
-}
-
-export async function resendRegisterEmail(req: Request, res: Response) {
-    try {
-        const { email } = req.body ?? {};
-
-        if (!isNonEmptyString(email)) {
-            return res.status(400).json({ message: 'Email is missing' });
-        }
-
-        await authService.resendRegisterEmail(email);
-
-        return res.status(200).json({ message: 'Verification email resent' });
-    } catch (error: any) {
-        console.log('RESEND REGISTER EMAIL ERROR:', error);
-
-        if (error.message === 'PENDING NOT FOUND') {
-            return res.status(404).json({ message: 'Registration request not found' });
-        }
-
-        if (error.message === 'EMAIL COOLDOWN') {
-            return res.status(429).json({ message: 'Please wait before sending again' });
-        }
-
-        return res.status(500).json({ message: 'Server error' });
     }
 }

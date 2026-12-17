@@ -2,7 +2,7 @@
 
 Backend for **ChessHub** — an online chess platform where players can compete against both humans and bots.
 
-The backend provides authentication, matchmaking, real-time gameplay, player management, administration tools, email verification, and chess engine integration.
+The backend provides authentication, matchmaking, real-time gameplay, player management, administration tools, and chess engine integration.
 
 ## Tech Stack
 
@@ -13,7 +13,6 @@ The backend provides authentication, matchmaking, real-time gameplay, player man
 - Mongoose
 - Socket.IO
 - JWT
-- Nodemailer
 - Docker
 - Cloudinary
 
@@ -31,7 +30,7 @@ Requires a running Docker engine (for example, Docker Desktop) and a separate de
 
 ### First time setup:
 
-1. Create `.env` (`cp .env.example .env`) and set `MONGO_URI`, `JWT_SECRET`, and credentials required by the features you use. Never commit `.env`.
+1. Create `.env` (`cp .env.example .env`) and set `MONGO_URI`, `CLIENT_URL` (the exact frontend origin), and credentials required by the features you use. Never commit `.env`.
 2. If engine binaries were downloaded as Git LFS pointers, run `git lfs pull`.
 3. Start Docker. Create the shared network once and build the dev image:
 
@@ -50,7 +49,7 @@ docker run --rm --platform linux/amd64 \
   --name chesshub-backend --network chesshub-dev \
   --env-file .env -p 127.0.0.1:3000:3000 \
   -v "$PWD/src:/app/src:ro" \
-  chesshub-backend-dev ./node_modules/.bin/ts-node-dev --respawn --transpile-only --poll src/index.ts
+  chesshub-backend-dev npm run dev
 ```
 
 **After start**
@@ -79,11 +78,21 @@ Then run it locally (stop the dev container first):
 ```bash
 docker run --rm --platform linux/amd64 \
   --name chesshub-backend --network chesshub-dev \
-  --env-file .env -p 127.0.0.1:3000:3000 \
+  --env-file .env -e NODE_ENV=development -p 127.0.0.1:3000:3000 \
   chesshub-backend
 ```
 
 After code changes, rebuild the image and start a new container. Actual deployment also needs hosting, HTTPS and production environment configuration.
+
+## Browser sessions
+
+Set `CLIENT_URL` to the frontend origin, including its scheme and port. For local Vite development the default is `http://localhost:5173`. If you use preview or Docker, set the actual frontend port. On Wi-Fi open the frontend and API on the same local IP. Mixing a localhost frontend and a LAN IP API can prevent the browser from sending the session cookie.
+
+In production, use HTTPS and `NODE_ENV=production`. The production Docker image sets this mode. Host the frontend and API on the same site, such as `app.example.com` and `api.example.com`. Set `CLIENT_URL=https://app.example.com` and build the frontend with `VITE_API_URL=https://api.example.com`.
+
+Login and registration set an HttpOnly cookie. Production cookies are also Secure and restricted to the API host. MongoDB stores the session hash and expiration, with a TTL index that removes expired sessions. Login lasts seven days. Logout revokes the current session and disconnects its Socket.IO connections on this server. Old Bearer JWTs are rejected, so existing browsers must sign in once.
+
+Browser writes require the configured Origin and `X-ChessHub-Request: 1`. Socket.IO checks Origin independently of HTTP CORS. Keep a single backend instance unless Socket.IO room events and disconnects are shared between instances.
 
 ## Checks
 
@@ -94,9 +103,9 @@ After code changes, rebuild the image and start a new container. Actual deployme
 ```bash
 docker run --rm --platform linux/amd64 \
   --name chesshub-backend --network chesshub-dev \
-  --env-file .env -p <YOUR_LOCAL_IP>:3000:3000 \
+  --env-file .env -e CLIENT_URL=http://<YOUR_LOCAL_IP>:5173 -p <YOUR_LOCAL_IP>:3000:3000 \
   -v "$PWD/src:/app/src:ro" \
-  chesshub-backend-dev ./node_modules/.bin/ts-node-dev --respawn --transpile-only --poll src/index.ts
+  chesshub-backend-dev npm run dev
 ```
 
 ### How to find `<YOUR_LOCAL_IP>` address
@@ -133,3 +142,14 @@ node --import tsx --test tests/botRecovery.test.ts
 ```
 
 Without `TEST_MONGO_URI`, this integration suite is skipped by `npm test`. The standard suite includes HTTP/Socket.IO regression tests and UCI timeout, exit and fragmented-output tests.
+
+## Move an existing account to a login
+
+The migration targets a database with one account. Run it before starting the new backend against a database that still uses email. The first command checks the account and the second applies the change.
+
+```sh
+node --env-file=.env --import tsx scripts/migrate-login.ts old@example.com new_login
+node --env-file=.env --import tsx scripts/migrate-login.ts old@example.com new_login --apply
+```
+
+The account keeps its ID and password hash. Registration uses a unique login, a password, and an invite key. MongoDB must support transactions.

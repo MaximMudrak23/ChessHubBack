@@ -1,7 +1,8 @@
 import { Server } from 'socket.io';
-import type { Server as HttpServer } from 'node:http';
-import jwt from 'jsonwebtoken';
-import { UserModel } from '../models/User.model';
+import type { IncomingMessage, Server as HttpServer, ServerResponse } from 'node:http';
+import { getClientOrigin } from '../config/session';
+import { findActiveSession } from '../services/session.service';
+import { getSessionId } from '../utils/sessionCookie';
 import { cancelPremoves, setPremoves } from '../services/premove.service';
 import { getMatchmakingCounts } from '../services/matchmakingCounts';
 
@@ -27,33 +28,52 @@ function parseId(value: unknown): string | null {
         ? value.toLowerCase() : null;
 }
 
-export function initSocket(server: HttpServer) {
+function sessionRoom(id: string) {
+    return `session:${id}`;
+}
+
+export function disconnectSession(id: string) {
+    io?.in(sessionRoom(id)).disconnectSockets(true);
+}
+
+export function disconnectUserSessions(userId: string) {
+    io?.in(getUserRoom(userId)).disconnectSockets(true);
+}
+
+export function initSocket(server: HttpServer, clientOrigin = getClientOrigin()) {
     io = new Server(server, {
-        cors: {
-            origin: '*',
-        },
+        cors: { origin: clientOrigin, credentials: true },
+    });
+
+    io.engine.use((req: IncomingMessage, _: ServerResponse, next: (error?: Error) => void) => {
+        const { origin, cookie, 'sec-fetch-site': site } = req.headers;
+        // Same-origin browser polling GETs may omit Origin. Native guests can still spectate.
+        if (origin === clientOrigin || (!origin && (site === 'same-origin' || (!site && !cookie)))) {
+            next();
+        } else {
+            next(new Error('Invalid origin'));
+        }
     });
 
     console.log('SOCKET IO INITIALIZED');
 
     io.use(async (socket, next) => {
-        const token = socket.handshake.auth?.token;
-        // Public game and profile subscriptions remain available without a token.
-        if (token === undefined) return next();
+        const claimedUserId = socket.handshake.auth?.userId;
+        if (socket.handshake.auth?.token !== undefined) return next(new Error('Unauthorized'));
+        const id = getSessionId(socket.request.headers.cookie);
+        if (!id) return next(claimedUserId === undefined ? undefined : new Error('Unauthorized'));
 
         try {
-            if (typeof token !== 'string' || !token) throw new Error('UNAUTHORIZED');
-            const payload = jwt.verify(token, process.env.JWT_SECRET!, { algorithms: ['HS256'] });
-            const userId = typeof payload === 'string' ? null : parseId(payload.userId);
-            if (!userId || typeof payload === 'string') throw new Error('UNAUTHORIZED');
-            if (!await UserModel.exists({ _id: userId })) throw new Error('UNAUTHORIZED');
-            if (payload.exp !== undefined && payload.exp * 1000 <= Date.now()) throw new Error('UNAUTHORIZED');
-
-            socket.data.userId = userId;
-            socket.data.expiresAt = payload.exp === undefined ? undefined : payload.exp * 1000;
+            const session = await findActiveSession(id);
+            if (!session || (claimedUserId !== undefined && claimedUserId !== String(session.userId))) {
+                return next(new Error('Unauthorized'));
+            }
+            socket.data.userId = String(session.userId);
+            socket.data.expiresAt = session.expiresAt.getTime();
+            socket.data.sessionId = session._id;
             next();
         } catch {
-            next(new Error('Unauthorized'));
+            next(new Error('Session check unavailable'));
         }
     });
 
@@ -83,8 +103,12 @@ export function initSocket(server: HttpServer) {
         if (userId) {
             expireSession();
             if (!socket.connected) return;
-            // Personal status does not depend on public profile watches or search subscriptions.
-            socket.join(getUserRoom(userId));
+            const id: string = socket.data.sessionId;
+            socket.join([getUserRoom(userId), sessionRoom(id)]);
+            // Cover revocation racing the handshake, before the socket was in the session room.
+            void findActiveSession(id).then(session => {
+                if (!session) socket.disconnect(true);
+            }).catch(() => socket.disconnect(true));
         }
 
         function handleRoomEvent(
