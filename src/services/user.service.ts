@@ -50,12 +50,22 @@ class UserService {
         const existingUser = await UserModel.findById(userID);
         if (!existingUser) throw new Error('USER NOT FOUND');
 
+        const frameChanged = avatarFrameURL !== undefined && avatarFrameURL !== (existingUser.avatarFrameURL ?? '');
+        if (frameChanged) {
+            const unlockedFrames = existingUser.unlockedFrames;
+            if (!unlockedFrames?.length || (avatarFrameURL !== '' && !unlockedFrames.includes(avatarFrameURL))) {
+                throw new Error('FRAME NOT AVAILABLE');
+            }
+        }
+
+        if (!fileBuffer && !frameChanged) return getSelfUserDTO(existingUser);
+
         if (fileBuffer) {
             const avatarURL = await uploadAvatarToCloudinary(userID, fileBuffer);
             existingUser.avatarURL = avatarURL;
         }
 
-        if (avatarFrameURL) existingUser.avatarFrameURL = avatarFrameURL;
+        if (frameChanged) existingUser.avatarFrameURL = avatarFrameURL;
 
         await existingUser.save();
         return getSelfUserDTO(existingUser);

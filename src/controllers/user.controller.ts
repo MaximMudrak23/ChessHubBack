@@ -135,7 +135,7 @@ export async function updateProfile(req: AuthRequest, res: Response) {
 
 export async function updateAvatar(req: AuthRequest, res: Response) {
     try {
-        const { avatarFrameURL } = req.body;
+        const { avatarFrameURL } = req.body ?? {};
         const existingUserID = req.userId;
 
         if (!existingUserID) return res.status(401).json({ message: 'Unauthorized' });
@@ -151,12 +151,15 @@ export async function updateAvatar(req: AuthRequest, res: Response) {
             user: updatedUser,
         });
     } catch (error: any) {
-        console.log('UPDATE AVATAR ERROR:', error);
-
         if (error.message === 'USER NOT FOUND') {
             return res.status(404).json({ message: 'User not found' });
         }
 
+        if (error.message === 'FRAME NOT AVAILABLE') {
+            return res.status(403).json({ message: 'Avatar frame is not available for this account' });
+        }
+
+        console.log('UPDATE AVATAR ERROR:', error);
         return res.status(500).json({ message: 'Server error' });
     }
 }
