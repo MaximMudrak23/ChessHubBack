@@ -1,3 +1,4 @@
+import { isObjectIdOrHexString } from 'mongoose';
 import { Response } from "express";
 import { AuthRequest } from "../middleware/auth.middleware";
 import { playerService } from "../services/player.service";
@@ -46,6 +47,19 @@ export async function getPlayerActiveGame(req: AuthRequest, res: Response) {
         });
     } catch (error) {
         console.log('GET PLAYER ACTIVE GAME ERROR:', error);
+        return res.status(500).json({ message: 'Server error' });
+    }
+}
+
+export async function getPlayerPresence(req: AuthRequest, res: Response) {
+    const playerId = String(req.params.id).toLowerCase();
+    if (!isObjectIdOrHexString(playerId)) {
+        return res.status(400).json({ message: 'Invalid player ID' });
+    }
+    try {
+        const online = await playerService.isOnline(playerId);
+        return res.json({ playerId, online });
+    } catch {
         return res.status(500).json({ message: 'Server error' });
     }
 }

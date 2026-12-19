@@ -9,6 +9,9 @@ import type { AddressInfo } from 'node:net';
 import { after, before, test, type TestContext } from 'node:test';
 import express from 'express';
 import { UserModel } from '../src/models/User.model';
+import { BotModel } from '../src/models/Bot.model';
+import { adminService } from '../src/services/admin.service';
+import { botQueueService } from '../src/services/botQueue.service';
 import { GameModel } from '../src/models/Game.model';
 import { MatchTicketModel } from '../src/models/MatchTicket.model';
 import { gameService } from '../src/services/game.service';
@@ -206,7 +209,7 @@ test('HTTP logout disconnects the session socket and its cookie cannot reconnect
     assert.equal((await openSocket(t, credentials)).handshake, '44{"message":"Unauthorized"}');
 });
 
-for (const event of ['game:join', 'game:leave', 'player:watch', 'player:unwatch', 'matchmaking:join', 'matchmaking:leave']) {
+for (const event of ['game:join', 'game:leave', 'player:watch', 'player:unwatch', 'player:presence:watch', 'player:presence:unwatch', 'matchmaking:join', 'matchmaking:leave']) {
     test(`${event} validates IDs including arrays and room prefixes`, async t => {
         fixture(t);
         const owner = await openSocket(t, auth());
@@ -516,4 +519,60 @@ test('only the waiting player may queue moves, with no public preview or extra c
     await gameService.makeMove(ids.owner, ids.game, 'wp4', 'd4');
     assert.equal(game.currentTurn, 'black');
     assert.equal(game.positionHistory.length, 5);
+});
+
+test('only authenticated presence watchers see first connect and last disconnect', async t => {
+    fixture(t);
+    const viewer = await openSocket(t, auth(ids.viewer));
+    const guest = await openSocket(t);
+    for (const client of [viewer, guest]) await client.emit('player:presence:watch', ids.opponent);
+    const first = await openSocket(t, auth(ids.opponent));
+    const second = await openSocket(t, auth(ids.opponent));
+    const headers = { Cookie: sessionCookie(ids.viewer) };
+    const url = `${baseURL}/players/presence/${ids.opponent}`;
+    assert.equal((await fetch(url)).status, 401);
+    assert.deepEqual(await (await fetch(url, { headers })).json(), { playerId: ids.opponent, online: true });
+    for (const tab of [first, second]) {
+        const closed = once(tab.socket, 'disconnect');
+        tab.client.close();
+        await closed;
+        await viewer.flush();
+        assert.equal(viewer.events().length, tab === first ? 1 : 2);
+    }
+    await viewer.emit('player:presence:unwatch', ids.opponent);
+    await openSocket(t, auth(ids.opponent));
+    await viewer.flush();
+    await guest.flush();
+    assert.deepEqual(guest.events(), []);
+    assert.deepEqual(viewer.events(), [
+        ['player:presence:update', { playerId: ids.opponent, online: true }],
+        ['player:presence:update', { playerId: ids.opponent, online: false }],
+    ]);
+});
+
+test('bot presence follows disabling and reactivation in snapshots and live updates', async t => {
+    fixture(t);
+    const viewer = await openSocket(t, auth(ids.viewer));
+    const bot = { _id: ids.opponent, status: 'searching', save: async () => {} };
+    t.mock.method(BotModel, 'findById', async () => bot);
+    t.mock.method(BotModel, 'exists', async filter => {
+        assert.deepEqual(filter, { _id: ids.opponent, status: { $ne: 'disabled' } });
+        return bot.status === 'disabled' ? null : bot;
+    });
+    t.mock.method(MatchTicketModel, 'deleteMany', async () => ({ deletedCount: 0 }));
+    t.mock.method(botQueueService, 'scheduleBotSearch', () => {});
+    const headers = { Cookie: sessionCookie(ids.viewer) };
+    const snapshot = async () => (await fetch(`${baseURL}/players/presence/${ids.opponent}`, { headers })).json();
+
+    await viewer.emit('player:presence:watch', ids.opponent);
+    assert.equal((await snapshot()).online, true);
+    await adminService.disableBot(ids.opponent);
+    assert.equal((await snapshot()).online, false);
+    await adminService.activateBot(ids.opponent);
+    assert.equal((await snapshot()).online, true);
+    await viewer.flush();
+    assert.deepEqual(viewer.events(), [
+        ['player:presence:update', { playerId: ids.opponent, online: false }],
+        ['player:presence:update', { playerId: ids.opponent, online: true }],
+    ]);
 });

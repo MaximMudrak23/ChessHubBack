@@ -166,9 +166,9 @@ class GameService {
         return existingGame;
     }
 
-    async getGameHistory(userID: string, page: number, limit: number) {
+    async getGameHistory(id: string, page: number, limit: number, playerType: 'user' | 'bot' = 'user') {
         // Mongoose does not cast IDs inside aggregation pipelines.
-        const playerId = new Types.ObjectId(userID);
+        const playerId = new Types.ObjectId(id);
         const [history] = await GameModel.aggregate<{
             games: GameHistoryRecord[];
             total: { count: number }[];
@@ -178,8 +178,8 @@ class GameService {
                     status: 'finished',
                     winner: { $in: ['white', 'black', 'draw'] },
                     $or: [
-                        { 'white.playerType': 'user', 'white.playerId': playerId },
-                        { 'black.playerType': 'user', 'black.playerId': playerId },
+                        { 'white.playerType': playerType, 'white.playerId': playerId },
+                        { 'black.playerType': playerType, 'black.playerId': playerId },
                     ],
                 },
             },
@@ -214,7 +214,7 @@ class GameService {
 
         const total = history?.total[0]?.count ?? 0;
         return {
-            games: (history?.games ?? []).map(game => getGameHistoryDTO(game, userID)),
+            games: (history?.games ?? []).map(game => getGameHistoryDTO(game, id, playerType)),
             pagination: {
                 page,
                 limit,

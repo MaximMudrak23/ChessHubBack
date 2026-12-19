@@ -7,6 +7,7 @@ const router = Router();
 router.get('/by-id/:id', getGameById);
 router.get('/active-game', authMiddleware, getActiveGame);
 router.get('/history', authMiddleware, getGameHistory);
+router.get('/history/:playerId', authMiddleware, getGameHistory);
 router.get('/search-status', authMiddleware, getSearchStatus);
 
 router.post('/move', authMiddleware, makeMove);

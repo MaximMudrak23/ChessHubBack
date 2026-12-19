@@ -3,8 +3,14 @@ import { BotModel } from '../models/Bot.model';
 import { GameModel } from '../models/Game.model';
 import { getPublicUserDTO } from '../dtos/user.dto';
 import { getPublicBotDTO } from '../dtos/bot.dto';
+import { isUserOnline } from '../socket/socket';
 
 class PlayerService {
+    async isOnline(id: string) {
+        if (isUserOnline(id)) return true;
+        return Boolean(await BotModel.exists({ _id: id, status: { $ne: 'disabled' } }));
+    }
+
     async searchPlayers(q: string, page: number, limit: number) {
         if (!q) {
             return {

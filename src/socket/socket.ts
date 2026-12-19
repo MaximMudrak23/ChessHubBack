@@ -15,6 +15,19 @@ let io: Server | null = null;
 export function getPlayerRoom(playerId: string) {
     return `player:${playerId}`;
 }
+
+function presenceRoom(playerId: string) {
+    return `presence:${playerId}`;
+}
+
+export function isUserOnline(userId: string) {
+    return io?.sockets.adapter.rooms.has(getUserRoom(userId)) ?? false;
+}
+
+export function publishPresence(playerId: string, online: boolean) {
+    io?.to(presenceRoom(playerId)).emit('player:presence:update', { playerId, online });
+}
+
 export function getMatchmakingRoom(userId: string) {
     return `matchmaking:${userId}`;
 }
@@ -85,7 +98,10 @@ export function initSocket(server: HttpServer, clientOrigin = getClientOrigin())
 
         socket.on('disconnect', () => {
             clearTimeout(expiryTimer);
-            if (userId) cancelPremoves(userId, socket.id);
+            if (userId) {
+                cancelPremoves(userId, socket.id);
+                if (!isUserOnline(userId)) publishPresence(userId, false);
+            }
             console.log('SOCKET DISCONNECTED:', socket.id);
         });
 
@@ -104,7 +120,9 @@ export function initSocket(server: HttpServer, clientOrigin = getClientOrigin())
             expireSession();
             if (!socket.connected) return;
             const id: string = socket.data.sessionId;
+            const firstConnection = !isUserOnline(userId);
             socket.join([getUserRoom(userId), sessionRoom(id)]);
+            if (firstConnection) publishPresence(userId, true);
             // Cover revocation racing the handshake, before the socket was in the session room.
             void findActiveSession(id).then(session => {
                 if (!session) socket.disconnect(true);
@@ -127,6 +145,11 @@ export function initSocket(server: HttpServer, clientOrigin = getClientOrigin())
                 if (action === 'join') socket.join(room);
                 else socket.leave(room);
             });
+        }
+
+        if (userId) {
+            handleRoomEvent('player:presence:watch', presenceRoom, 'join');
+            handleRoomEvent('player:presence:unwatch', presenceRoom, 'leave');
         }
 
         socket.on('matchmaking:counts:watch', async () => {

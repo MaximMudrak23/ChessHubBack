@@ -185,3 +185,32 @@ test('history database failures return a generic error without exposing internal
     t.mock.method(GameModel, 'aggregate', async () => { throw new Error('private database details'); });
     assert.deepEqual(await request(), { status: 500, body: { message: 'Server error' } });
 });
+
+test('profile history requires a session and a valid, existing player', async t => {
+    const aggregate = t.mock.method(GameModel, 'aggregate', async () => []);
+    t.mock.method(UserModel, 'findById', async () => null);
+    t.mock.method(BotModel, 'findById', async () => null);
+    assert.equal((await request(`/${ids.black}`, null)).status, 401);
+    assert.equal((await request('/invalid')).status, 400);
+    assert.equal((await request(`/${ids.black}`)).status, 404);
+    assert.equal(aggregate.mock.callCount(), 0);
+});
+
+for (const playerType of ['bot', 'user'] as const) {
+    test(`profile history uses the selected ${playerType}'s side, not the viewer's`, async t => {
+        const profile = { _id: ids.black, name: 'Other player' };
+        t.mock.method(UserModel, 'findById', async () => playerType === 'user' ? profile : null);
+        t.mock.method(BotModel, 'findById', async () => profile);
+        t.mock.method(GameModel, 'aggregate', async ([{ $match }]) => {
+            assert.deepEqual($match.$or, [
+                { 'white.playerType': playerType, 'white.playerId': ids.black },
+                { 'black.playerType': playerType, 'black.playerId': ids.black },
+            ]);
+            const game = record({ white: { playerType, playerId: ids.black }, black: record().white });
+            return [{ games: [game], total: [{ count: 1 }] }];
+        });
+        const response = await request(`/${ids.black}`);
+        assert.equal(response.status, 200);
+        assert.equal(response.body.games[0].result, 'win');
+    });
+}

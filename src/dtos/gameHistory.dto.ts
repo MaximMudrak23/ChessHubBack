@@ -25,11 +25,11 @@ function getHistoryPlayerDTO(player: HistoryPlayer) {
     };
 }
 
-export function getGameHistoryDTO(game: GameHistoryRecord, userID: string) {
-    const userSide = game.white.playerType === 'user' && String(game.white.playerId) === userID
+export function getGameHistoryDTO(game: GameHistoryRecord, id: string, playerType: HistoryPlayer['playerType'] = 'user') {
+    const playerSide = game.white.playerType === playerType && String(game.white.playerId) === id
         ? 'white'
         : 'black';
-    const result = game.winner === 'draw' ? 'draw' : game.winner === userSide ? 'win' : 'loss';
+    const result = game.winner === 'draw' ? 'draw' : game.winner === playerSide ? 'win' : 'loss';
 
     return {
         id: String(game._id),

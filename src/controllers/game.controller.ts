@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import { AuthRequest } from '../middleware/auth.middleware';
+import { playerService } from '../services/player.service';
 import { gameService } from '../services/game.service';
 import { isObjectIdOrHexString } from 'mongoose';
 import { serializeGame } from '../chess/gameClock';
@@ -126,9 +127,18 @@ export async function getGameHistory(req: AuthRequest, res: Response) {
             return res.status(400).json({ message: 'Invalid pagination: page must be a positive integer, limit must be 1-100' });
         }
 
-        const history = await gameService.getGameHistory(userID, Number(page), Number(limit));
+        const { playerId = userID } = req.params;
+        if (typeof playerId !== 'string' || !isObjectIdOrHexString(playerId)) {
+            return res.status(400).json({ message: 'Invalid player ID' });
+        }
+        const id = playerId.toLowerCase();
+        const isBot = id !== userID && (await playerService.getPlayerById(id)).isBot;
+        const history = await gameService.getGameHistory(id, Number(page), Number(limit), isBot ? 'bot' : 'user');
         return res.status(200).json(history);
     } catch (error) {
+        if (error instanceof Error && error.message === 'PLAYER NOT FOUND') {
+            return res.status(404).json({ message: 'Player not found' });
+        }
         console.log('GET GAME HISTORY ERROR:', error);
         return res.status(500).json({ message: 'Server error' });
     }

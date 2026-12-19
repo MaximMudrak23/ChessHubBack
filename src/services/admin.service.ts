@@ -8,7 +8,7 @@ import { getPrivateUserDTO } from '../dtos/user.dto';
 import { getPrivateBotDTO } from '../dtos/bot.dto';
 import { botQueueService } from './botQueue.service';
 import { GameModel } from '../models/Game.model';
-import { disconnectUserSessions, publishMatchmakingCounts } from '../socket/socket';
+import { disconnectUserSessions, publishMatchmakingCounts, publishPresence } from '../socket/socket';
 import { uploadAvatarToCloudinary } from '../utils/uploadAvatar';
 
 type EngineType = 'stockfish' | 'komodo' | 'dragon' | 'reckless';
@@ -107,6 +107,7 @@ class AdminService {
 
         existingBot.status = 'disabled';
         await existingBot.save();
+        publishPresence(String(existingBot._id), false);
         const { deletedCount } = await MatchTicketModel.deleteMany({ ownerType: 'bot', ownerId: existingBot._id });
         if (deletedCount > 0) void publishMatchmakingCounts();
         return getPrivateBotDTO(existingBot);
@@ -120,6 +121,7 @@ class AdminService {
 
         existingBot.status = 'idle';
         await existingBot.save();
+        publishPresence(String(existingBot._id), true);
 
         botQueueService.scheduleBotSearch(existingBot._id.toString());
         return getPrivateBotDTO(existingBot);
