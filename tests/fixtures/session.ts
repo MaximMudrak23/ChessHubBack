@@ -27,8 +27,23 @@ export function stubSessionStore(t: TestContext) {
         issued.set(session._id, session);
         return { acknowledged: true, insertedId: session._id };
     });
-    t.mock.method(SessionModel.collection, 'deleteOne', async (filter: { _id: string }) =>
-        ({ acknowledged: true, deletedCount: Number(issued.delete(filter._id) || fixtures.delete(filter._id)) }));
+    t.mock.method(SessionModel.collection, 'findOneAndDelete', async ({ _id }: { _id: string }) => {
+        const session = issued.get(_id) ?? fixtures.get(_id);
+        issued.delete(_id);
+        fixtures.delete(_id);
+        return session ?? null;
+    });
+    t.mock.method(SessionModel.collection, 'deleteMany', async ({ userId }: { userId: unknown }) => {
+        let deletedCount = 0;
+        for (const store of [issued, fixtures]) {
+            for (const [id, session] of store) {
+                if (String(session.userId) !== String(userId)) continue;
+                store.delete(id);
+                deletedCount++;
+            }
+        }
+        return { acknowledged: true, deletedCount };
+    });
     const userExists = t.mock.method(UserModel, 'exists', async ({ _id }) => ({ _id }));
     return { issued, userExists };
 }

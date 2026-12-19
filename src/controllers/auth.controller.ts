@@ -6,8 +6,9 @@ import { parseLogin } from '../utils/login';
 
 import { clearSessionCookie, getSessionId, setSessionCookie } from '../utils/sessionCookie';
 import { EXPECTED_USER_HEADER } from '../config/session';
-import { findActiveSession, revokeSession } from '../services/session.service';
-import { disconnectSession } from '../socket/socket';
+import { findActiveSession, listActiveSessions, revokeSession, revokeUserSessions } from '../services/session.service';
+import { disconnectSession, disconnectUserSessions, publishSessionChange } from '../socket/socket';
+import { describeSessionDevice } from '../utils/sessionDevice';
 
 export async function logout(req: Request, res: Response) {
     try {
@@ -20,8 +21,9 @@ export async function logout(req: Request, res: Response) {
             }
         }
         if (id) {
-            await revokeSession(id);
+            const userId = await revokeSession(id);
             disconnectSession(id);
+            if (userId) publishSessionChange(userId);
         }
         clearSessionCookie(res);
         return res.sendStatus(204);
@@ -30,8 +32,40 @@ export async function logout(req: Request, res: Response) {
     }
 }
 
+export async function listSessions(req: AuthRequest, res: Response) {
+    const userId = req.userId;
+    if (!userId) return res.status(401).json({ message: 'Unauthorized' });
+
+    try {
+        const sessions = await listActiveSessions(userId, getSessionId(req.headers.cookie));
+        return res.json({ sessions });
+    } catch {
+        return res.status(500).json({ message: 'Unable to load active sessions' });
+    }
+}
+
+export async function logoutAll(req: AuthRequest, res: Response) {
+    const userId = req.userId;
+    if (!userId) return res.status(401).json({ message: 'Unauthorized' });
+
+    try {
+        await revokeUserSessions(userId);
+        disconnectUserSessions(userId);
+        clearSessionCookie(res);
+        return res.sendStatus(204);
+    } catch {
+        return res.status(500).json({ message: 'Unable to sign out of all devices' });
+    }
+}
+
 function isNonEmptyString(value: unknown): value is string {
     return typeof value === 'string' && value.trim().length > 0;
+}
+
+function publishSignIn(userId: string, previousId: string | null, previousUserId: string | null) {
+    if (previousId) disconnectSession(previousId);
+    if (previousUserId && previousUserId !== userId) publishSessionChange(previousUserId);
+    publishSessionChange(userId);
 }
 
 export async function register(req: Request, res: Response) {
@@ -47,9 +81,10 @@ export async function register(req: Request, res: Response) {
         }
 
         const previousId = getSessionId(req.headers.cookie);
-        const result = await authService.register(login, password, key.trim(), previousId ?? undefined);
+        const device = describeSessionDevice(req.get('User-Agent'));
+        const result = await authService.register(login, password, key.trim(), device, previousId ?? undefined);
 
-        if (previousId) disconnectSession(previousId);
+        publishSignIn(String(result.user.id), previousId, result.session.previousUserId);
         setSessionCookie(res, result.session);
         return res.status(201).json({
             message: 'User created',
@@ -79,9 +114,10 @@ export async function login(req: Request, res: Response) {
         }
 
         const previousId = getSessionId(req.headers.cookie);
-        const result = await authService.login(login, password, previousId ?? undefined);
+        const device = describeSessionDevice(req.get('User-Agent'));
+        const result = await authService.login(login, password, device, previousId ?? undefined);
 
-        if (previousId) disconnectSession(previousId);
+        publishSignIn(String(result.user.id), previousId, result.session.previousUserId);
         setSessionCookie(res, result.session);
         return res.status(200).json({
             message: 'Login success',

@@ -45,6 +45,14 @@ function sessionRoom(id: string) {
     return `session:${id}`;
 }
 
+function sessionUpdatesRoom(userId: string) {
+    return `sessions:updates:${userId}`;
+}
+
+export function publishSessionChange(userId: string) {
+    io?.to(sessionUpdatesRoom(userId)).emit('sessions:changed');
+}
+
 export function disconnectSession(id: string) {
     io?.in(sessionRoom(id)).disconnectSockets(true);
 }
@@ -158,6 +166,15 @@ export function initSocket(server: HttpServer, clientOrigin = getClientOrigin())
             void publishMatchmakingCounts();
         });
         socket.on('matchmaking:counts:unwatch', () => socket.leave(matchmakingCountsRoom));
+
+        socket.on('sessions:watch', async (acknowledge: unknown) => {
+            if (!userId || expiresAt === undefined || expiresAt <= Date.now()) return;
+            await socket.join(sessionUpdatesRoom(userId));
+            if (typeof acknowledge === 'function') acknowledge();
+        });
+        socket.on('sessions:unwatch', () => {
+            if (userId) void socket.leave(sessionUpdatesRoom(userId));
+        });
 
         socket.on('game:premoves', async (data, acknowledge) => {
             const gameId = parseId(data?.gameId);

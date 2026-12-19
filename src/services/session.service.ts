@@ -5,12 +5,19 @@ import { UserModel } from '../models/User.model';
 
 export const SESSION_MAX_AGE = 7 * 24 * 60 * 60 * 1000;
 
-export async function issueSession(userId: Types.ObjectId, transaction?: ClientSession, previousId?: string) {
+type SessionOptions = {
+    device: string;
+    previousId?: string;
+    transaction?: ClientSession;
+};
+
+export async function issueSession(userId: Types.ObjectId, { device, previousId, transaction }: SessionOptions) {
     const secret = randomBytes(32).toString('base64url');
-    const expiresAt = new Date(Date.now() + SESSION_MAX_AGE);
-    await new SessionModel({ _id: hashSessionSecret(secret), userId, expiresAt }).save({ session: transaction });
-    if (previousId) await SessionModel.deleteOne({ _id: previousId }, { session: transaction });
-    return { secret, expiresAt };
+    const createdAt = new Date();
+    const expiresAt = new Date(createdAt.getTime() + SESSION_MAX_AGE);
+    await new SessionModel({ _id: hashSessionSecret(secret), userId, device, createdAt, expiresAt }).save({ session: transaction });
+    const previousUserId = previousId ? await revokeSession(previousId, transaction) : null;
+    return { secret, expiresAt, previousUserId };
 }
 
 export function hashSessionSecret(secret: string) {
@@ -25,6 +32,26 @@ export async function findActiveSession(id: string) {
     return session;
 }
 
-export async function revokeSession(id: string) {
-    await SessionModel.deleteOne({ _id: id });
+export async function revokeSession(id: string, transaction?: ClientSession) {
+    const session = await SessionModel.findOneAndDelete({ _id: id }, { session: transaction })
+        .select('userId').lean();
+    return session ? String(session.userId) : null;
+}
+
+export async function listActiveSessions(userId: string, currentId: string | null) {
+    const sessions = await SessionModel.find({ userId, expiresAt: { $gt: new Date() } })
+        .select('_id device createdAt expiresAt')
+        .sort({ expiresAt: -1 })
+        .lean();
+
+    return sessions.map(session => ({
+        device: session.device ?? 'Unknown browser',
+        createdAt: session.createdAt ?? new Date(session.expiresAt.getTime() - SESSION_MAX_AGE),
+        expiresAt: session.expiresAt,
+        isCurrent: session._id === currentId,
+    }));
+}
+
+export async function revokeUserSessions(userId: string) {
+    await SessionModel.deleteMany({ userId });
 }

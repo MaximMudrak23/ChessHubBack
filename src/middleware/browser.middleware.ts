@@ -7,6 +7,7 @@ export function browserCors(clientOrigin: string) {
         origin: (origin, done) => done(null, origin === clientOrigin),
         credentials: true,
         allowedHeaders: ['Content-Type', CSRF_HEADER, EXPECTED_USER_HEADER],
+        exposedHeaders: ['Retry-After'],
     });
 }
 

@@ -7,13 +7,14 @@ import { createHmac, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { after, before, test } from 'node:test';
+import { after, before, test, type TestContext } from 'node:test';
 import bcrypt from 'bcrypt';
 import mongoose from 'mongoose';
 import express from 'express';
 import authRoutes from '../src/routes/auth.routes';
 import { KeyModel } from '../src/models/Key.model';
 import { UserModel } from '../src/models/User.model';
+import { SESSION_MAX_AGE } from '../src/services/session.service';
 
 const app = express();
 app.use(browserCors(CLIENT_ORIGIN));
@@ -59,7 +60,7 @@ function assertAuthenticated(result: Awaited<ReturnType<typeof request>>) {
     assert.equal('password' in result.body.user, false);
 }
 
-async function request(path: string, body?: unknown, cookie?: string | null, signal?: AbortSignal, headers = writeHeaders) {
+async function request(path: string, body?: unknown, cookie?: string | null, signal?: AbortSignal, headers: Record<string, string> = writeHeaders) {
     const response = await fetch(`${baseURL}/auth${path}`, {
         signal,
         method: body === undefined ? 'GET' : 'POST',
@@ -245,10 +246,7 @@ test('registration rejects a missing or already consumed invite', async t => {
     assert.equal(save.mock.callCount(), 0);
 });
 
-test('concurrent registrations with one invite create exactly one account', {
-    skip: !process.env.TEST_MONGO_URI,
-    timeout: 15_000,
-}, async t => {
+async function connectAuthTestDatabase(t: TestContext) {
     const dbName = `chesshub_test_auth_${randomUUID().replaceAll('-', '')}`;
     await mongoose.connect(process.env.TEST_MONGO_URI!, { dbName, serverSelectionTimeoutMS: 5000 });
     t.after(async () => {
@@ -256,6 +254,13 @@ test('concurrent registrations with one invite create exactly one account', {
         try { await mongoose.connection.dropDatabase(); }
         finally { await mongoose.disconnect(); }
     });
+}
+
+test('concurrent registrations with one invite create exactly one account', {
+    skip: !process.env.TEST_MONGO_URI,
+    timeout: 15_000,
+}, async t => {
+    await connectAuthTestDatabase(t);
     await Promise.all([KeyModel.init(), UserModel.init(), SessionModel.init()]);
     await KeyModel.create({ code: invite.code });
 
@@ -287,6 +292,74 @@ test('concurrent registrations with one invite create exactly one account', {
     assert.equal(await SessionModel.countDocuments(), 1);
     assert.equal((await request('/me', undefined, winner.cookie)).status, 200);
     assert.equal(await KeyModel.countDocuments({ code: invite.code }), 0);
+});
+
+test('active sessions are private and logout-all revokes only the authenticated account', {
+    skip: !process.env.TEST_MONGO_URI,
+    timeout: 15_000,
+}, async t => {
+    await connectAuthTestDatabase(t);
+    const otherId = '507f1f77bcf86cd799439012';
+    const otherLogin = 'another_player';
+    await UserModel.create([user, { ...user, _id: otherId, login: otherLogin }]);
+
+    const credentials = { login: user.login, password };
+    const login = (loginCredentials: typeof credentials, agent: string) =>
+        request('/login', loginCredentials, undefined, t.signal, { ...writeHeaders, 'User-Agent': agent });
+    const first = await login(credentials, 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/130.0.0.0 Safari/537.36');
+    const second = await login(credentials, 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Firefox/130.0');
+    const other = await login({ login: otherLogin, password }, 'Mozilla/5.0 (X11; Linux x86_64) Chrome/130.0.0.0');
+    assert.deepEqual([first.status, second.status, other.status], [200, 200, 200]);
+    assert.notEqual(first.cookie, second.cookie);
+
+    const legacyExpiresAt = new Date(Date.now() + 60_000);
+    await SessionModel.create([
+        { _id: 'legacy-session', userId: user._id, expiresAt: legacyExpiresAt },
+        { _id: 'expired-session', userId: user._id, expiresAt: new Date(Date.now() - 60_000) },
+    ]);
+
+    assert.equal((await request('/sessions')).status, 401);
+    assert.equal((await request('/logout-all', {})).status, 401);
+    const active = await request('/sessions', undefined, first.cookie);
+    assert.equal(active.status, 200);
+    assert.equal(active.headers.get('Cache-Control'), 'no-store');
+    const { sessions } = active.body;
+    assert.equal(sessions.length, 3);
+    const byDevice = Object.fromEntries(sessions.map(session => [session.device, session]));
+    assert.deepEqual(Object.keys(byDevice).sort(), ['Chrome on macOS', 'Firefox on Windows', 'Unknown browser']);
+    assert.deepEqual(sessions.filter(session => session.isCurrent).map(session => session.device), ['Chrome on macOS']);
+    assert.equal(byDevice['Unknown browser'].createdAt, new Date(legacyExpiresAt.getTime() - SESSION_MAX_AGE).toISOString());
+    for (const session of sessions) {
+        assert.deepEqual(Object.keys(session).sort(), ['createdAt', 'device', 'expiresAt', 'isCurrent']);
+        assert.equal(Date.parse(session.expiresAt) - Date.parse(session.createdAt), SESSION_MAX_AGE);
+    }
+    const remoteView = await request('/sessions', undefined, second.cookie);
+    assert.deepEqual(remoteView.body.sessions.filter(session => session.isCurrent).map(session => session.device), ['Firefox on Windows']);
+
+    for (let i = 0; i < 10; i++) {
+        const cookie = i % 2 === 0 ? first.cookie : second.cookie;
+        assert.equal((await request('/sessions', undefined, cookie)).status, 200);
+    }
+    const limited = await request('/sessions', undefined, first.cookie);
+    assert.equal(limited.status, 429);
+    assert.match(limited.headers.get('Retry-After') ?? '', /^[1-9]\d?$/);
+    assert.equal(limited.headers.get('Access-Control-Expose-Headers'), 'Retry-After');
+    assert.equal((await request('/sessions', undefined, other.cookie)).status, 200);
+
+    const rejected = await request('/logout-all', {}, first.cookie, undefined, { ...writeHeaders, Origin: 'https://other.example' });
+    assert.equal(rejected.status, 403);
+    assert.equal((await request('/me', undefined, first.cookie)).status, 200);
+    const signedOut = await request('/logout-all', { userId: otherId }, first.cookie);
+    assert.equal(signedOut.status, 204);
+    assert.match(signedOut.cookie ?? '', /chesshub_session=; Path=\//);
+    assert.equal(await SessionModel.countDocuments({ userId: user._id }), 0);
+    assert.equal(await SessionModel.countDocuments({ userId: otherId }), 1);
+    for (const oldCookie of [first.cookie, second.cookie]) {
+        assert.equal((await request('/me', undefined, oldCookie)).status, 401);
+        assert.equal((await request('/sessions', undefined, oldCookie)).status, 401);
+    }
+    assert.equal((await request('/me', undefined, other.cookie)).status, 200);
+    assert.equal((await login(credentials, 'Unknown')).status, 200);
 });
 
 test('registration rejects duplicate logins without issuing a session', async t => {

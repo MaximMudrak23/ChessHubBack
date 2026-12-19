@@ -6,7 +6,7 @@ import { issueSession } from './session.service';
 import { getSelfUserDTO } from '../dtos/user.dto';
 
 class AuthService {
-    async register(login: string, password: string, key: string, previousId?: string) {
+    async register(login: string, password: string, key: string, device: string, previousId?: string) {
         if (!await KeyModel.exists({ code: key })) throw new Error('INVALID KEY');
         const hashedPassword = await bcrypt.hash(password, 10);
 
@@ -16,18 +16,18 @@ class AuthService {
 
             const name = `User${Math.floor(Math.random() * 100_000)}`;
             const user = await new UserModel({ name, login, password: hashedPassword }).save({ session });
-            return { session: await issueSession(user._id, session, previousId), user: getSelfUserDTO(user) };
+            return { session: await issueSession(user._id, { device, transaction: session, previousId }), user: getSelfUserDTO(user) };
         });
     }
 
-    async login(login: string, password: string, previousId?: string) {
+    async login(login: string, password: string, device: string, previousId?: string) {
         const user = await UserModel.findOne({ login });
         if (!user || !await bcrypt.compare(password, user.password)) {
             throw new Error('INVALID CREDENTIALS');
         }
         const session = previousId
-            ? await mongoose.connection.transaction(transaction => issueSession(user._id, transaction, previousId))
-            : await issueSession(user._id);
+            ? await mongoose.connection.transaction(transaction => issueSession(user._id, { device, transaction, previousId }))
+            : await issueSession(user._id, { device });
         return { session, user: getSelfUserDTO(user) };
     }
 }

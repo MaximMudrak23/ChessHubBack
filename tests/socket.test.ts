@@ -7,6 +7,7 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { after, before, test, type TestContext } from 'node:test';
+import bcrypt from 'bcrypt';
 import express from 'express';
 import { UserModel } from '../src/models/User.model';
 import { BotModel } from '../src/models/Bot.model';
@@ -207,6 +208,71 @@ test('HTTP logout disconnects the session socket and its cookie cannot reconnect
     assert.equal(response.status, 204);
     await disconnected;
     assert.equal((await openSocket(t, credentials)).handshake, '44{"message":"Unauthorized"}');
+});
+
+test('HTTP logout-all disconnects every account socket and leaves other accounts connected', { timeout: 5000 }, async t => {
+    fixture(t);
+    const first = auth();
+    const second = auth();
+    const unrelated = await openSocket(t, auth(ids.viewer));
+    const clients = await Promise.all([openSocket(t, first), openSocket(t, second)]);
+    const disconnected = Promise.all(clients.map(client => once(client.socket, 'disconnect', { signal: t.signal })));
+
+    const response = await fetch(`${baseURL}/auth/logout-all`, {
+        method: 'POST', headers: { ...writeHeaders, Cookie: first.cookie },
+    });
+    assert.equal(response.status, 204);
+    await disconnected;
+    await unrelated.flush();
+    for (const credentials of [first, second]) {
+        assert.equal((await openSocket(t, credentials)).handshake, '44{"message":"Unauthorized"}');
+    }
+});
+
+test('only subscribed sockets of the affected account receive session changes', async t => {
+    fixture(t);
+    const [watching, idle, other, guest] = await Promise.all([
+        openSocket(t, auth()), openSocket(t, auth()), openSocket(t, auth(ids.viewer)), openSocket(t),
+    ]);
+    await watching.emit('sessions:watch', null);
+    await other.emit('sessions:watch', ids.owner);
+    await guest.emit('sessions:watch', ids.owner);
+
+    const password = 'test-session-password';
+    const user = new UserModel({ _id: ids.owner, login: 'chess_player', password: await bcrypt.hash(password, 4) });
+    t.mock.method(UserModel, 'findOne', async () => user);
+    t.mock.method(mongoose.connection, 'transaction', async callback => callback({}));
+    const login = async (previousCookie?: string) => {
+        const response = await fetch(`${baseURL}/auth/login`, {
+            method: 'POST',
+            headers: {
+                ...writeHeaders, 'Content-Type': 'application/json',
+                ...(previousCookie ? { Cookie: previousCookie } : {}),
+            },
+            body: JSON.stringify({ login: user.login, password }),
+        });
+        assert.equal(response.status, 200);
+        const cookie = response.headers.get('Set-Cookie');
+        assert.ok(cookie);
+        return cookie.split(';')[0];
+    };
+
+    const cookie = await login(await login());
+    const logout = await fetch(`${baseURL}/auth/logout`, {
+        method: 'POST', headers: { ...writeHeaders, Cookie: cookie },
+    });
+    assert.equal(logout.status, 204);
+    const changes = () => watching.events().filter(([event]) => event === 'sessions:changed');
+    await Promise.all([watching, idle, other, guest].map(client => client.flush()));
+    assert.deepEqual(changes(), [['sessions:changed'], ['sessions:changed'], ['sessions:changed']]);
+    for (const client of [idle, other, guest]) {
+        assert.ok(!client.events().some(([event]) => event === 'sessions:changed'));
+    }
+
+    await watching.emit('sessions:unwatch', null);
+    await login();
+    await watching.flush();
+    assert.equal(changes().length, 3);
 });
 
 for (const event of ['game:join', 'game:leave', 'player:watch', 'player:unwatch', 'player:presence:watch', 'player:presence:unwatch', 'matchmaking:join', 'matchmaking:leave']) {
