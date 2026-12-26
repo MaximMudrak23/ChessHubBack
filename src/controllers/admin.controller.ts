@@ -189,6 +189,7 @@ export async function updateAdminBot(req: AuthRequest, res: Response) {
 export async function deleteAdminBot(req: AuthRequest, res: Response) {
     try {
         const id = String(req.params.id);
+        if (!isObjectIdOrHexString(id)) return res.status(400).json({ message: 'Invalid bot ID' });
 
         await adminService.deleteBot(id);
 
@@ -199,7 +200,7 @@ export async function deleteAdminBot(req: AuthRequest, res: Response) {
         if (error.message === 'BOT NOT FOUND') {
             return res.status(404).json({ message: 'Bot not found' });
         }
-        if (error.message === 'BOT IS PLAYING') {
+        if (error.message === 'BOT HAS ACTIVE GAME') {
             return res.status(400).json({ message: 'Cannot delete bot while playing' });
         }
 
@@ -210,6 +211,7 @@ export async function deleteAdminBot(req: AuthRequest, res: Response) {
 export async function disableAdminBot(req: AuthRequest, res: Response) {
     try {
         const id = String(req.params.id);
+        if (!isObjectIdOrHexString(id)) return res.status(400).json({ message: 'Invalid bot ID' });
 
         const existingBot = await adminService.disableBot(id);
 
@@ -234,6 +236,7 @@ export async function disableAdminBot(req: AuthRequest, res: Response) {
 export async function activateAdminBot(req: AuthRequest, res: Response) {
     try {
         const id = String(req.params.id);
+        if (!isObjectIdOrHexString(id)) return res.status(400).json({ message: 'Invalid bot ID' });
 
         const existingBot = await adminService.activateBot(id);
 

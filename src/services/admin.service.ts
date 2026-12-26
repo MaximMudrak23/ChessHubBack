@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import mongoose from 'mongoose';
 import { SessionModel } from '../models/Session.model';
 import { UserModel } from '../models/User.model'
 import { BotModel } from '../models/Bot.model'
@@ -80,21 +81,25 @@ class AdminService {
     }
 
     async deleteBot(botID: string) {
-        const existingBot = await BotModel.findById(botID);
-        
-        if (!existingBot) throw new Error('BOT NOT FOUND');
-        const activeGame = await GameModel.findOne({
-            status: 'active',
-            $or: [
-                { 'white.playerType': 'bot', 'white.playerId': existingBot._id },
-                { 'black.playerType': 'bot', 'black.playerId': existingBot._id },
-            ],
+        const { bot, deletedCount } = await mongoose.connection.transaction(async session => {
+            // Write the bot document in the same transaction as the active game check.
+            // This conflicts with a match starting concurrently for this bot.
+            const bot = await BotModel.findByIdAndDelete(botID, { session });
+            if (!bot) throw new Error('BOT NOT FOUND');
+            const activeGame = await GameModel.exists({
+                status: 'active',
+                $or: [
+                    { 'white.playerType': 'bot', 'white.playerId': bot._id },
+                    { 'black.playerType': 'bot', 'black.playerId': bot._id },
+                ],
+            }).session(session);
+            if (activeGame) throw new Error('BOT HAS ACTIVE GAME');
+            const tickets = await MatchTicketModel.deleteMany({ ownerType: 'bot', ownerId: bot._id }, { session });
+            return { bot, deletedCount: tickets.deletedCount };
         });
 
-        if (activeGame) throw new Error('BOT HAS ACTIVE GAME');
-
-        await existingBot.deleteOne();
-        const { deletedCount } = await MatchTicketModel.deleteMany({ ownerType: 'bot', ownerId: existingBot._id });
+        const id = String(bot._id);
+        publishPresence(id, false);
         if (deletedCount > 0) void publishMatchmakingCounts();
         return true;
     }
