@@ -11,6 +11,10 @@ export const GAME_TIME_MS: Record<GameMode, number> = {
     rapid: 600_000,
 };
 
+export function isPgnTimeControl(value: string) {
+    return /^(?:-|[1-9]\d{0,8}(?:\+\d{1,9}|\/[1-9]\d{0,8})?)$/.test(value);
+}
+
 export function isGameMode(value: unknown): value is GameMode {
     return GAME_MODES.some(mode => mode === value);
 }

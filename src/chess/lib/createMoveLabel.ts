@@ -3,7 +3,7 @@ import { getPieceSide } from './getPiece';
 import { canMovePiece } from './canMovePiece';
 import { isMoveSafe } from './isMoveSafe';
 
-// Creates SAN-like move label for move history and future PGN export.
+// Creates a SAN move label for the game history and PGN export.
 
 const pieceLabels = {
     p: '',
@@ -35,9 +35,8 @@ export function createMoveLabel({
     isCheck,
     isCheckmate,
 }: Args) {
-    if (isCastling) {
-        return targetSquare[0] === 'g' ? 'O-O' : 'O-O-O';
-    }
+    const ending = isCheckmate ? '#' : isCheck ? '+' : '';
+    if (isCastling) return (targetSquare[0] === 'g' ? 'O-O' : 'O-O-O') + ending;
 
     const pieceName = piece.piece[1] as keyof typeof pieceLabels;
     const pieceLabel = pieceLabels[pieceName];
@@ -54,30 +53,18 @@ export function createMoveLabel({
             isMoveSafe(p, pieces, targetSquare)
         );
 
-    const needFromFile =
-        pieceName !== 'p' &&
-        samePieces.some(p => p.square[0] !== fromFile);
-
-    const needFromRank =
-        pieceName !== 'p' &&
-        samePieces.some(p => p.square[1] !== piece.square[1]);
-
-    const disambiguation =
-        pieceName === 'p'
-            ? isCapture ? fromFile : ''
-            : samePieces.length
-                ? `${needFromFile ? fromFile : ''}${needFromRank ? piece.square[1] : ''}`
-                : '';
+    let disambiguation = '';
+    if (pieceName === 'p') {
+        if (isCapture) disambiguation = fromFile;
+    } else if (samePieces.length) {
+        if (samePieces.every(p => p.square[0] !== fromFile)) disambiguation = fromFile;
+        else if (samePieces.every(p => p.square[1] !== piece.square[1])) disambiguation = piece.square[1];
+        else disambiguation = piece.square;
+    }
 
     const promotion = promotedPiece
         ? `=${promotedPiece[1].toUpperCase()}`
         : '';
-
-    const ending = isCheckmate
-        ? '#'
-        : isCheck
-            ? '+'
-            : '';
 
     return `${pieceLabel}${disambiguation}${isCapture ? 'x' : ''}${targetSquare}${promotion}${ending}`;
 }

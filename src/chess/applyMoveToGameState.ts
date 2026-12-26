@@ -7,7 +7,7 @@ import { getMoveFlags } from './lib/applyMove/getMoveFlags';
 import { getPromotedPiece, isPromotionMove } from './lib/applyMove/getPromotedPiece';
 import { getNextPieces } from './lib/applyMove/getNextPieces';
 import { updateMoveCounters } from './lib/applyMove/updateMoveCounters';
-import { addMoveToHistory } from './lib/applyMove/addMoveToHistory';
+import { addMoveToHistory, type MoveHistoryRow } from './lib/applyMove/addMoveToHistory';
 import { addPositionToHistory } from './lib/applyMove/addPositionToHistory';
 import { getGameStatus } from './lib/applyMove/getGameStatus';
 import { createMoveLabel } from './lib/createMoveLabel';
@@ -18,15 +18,10 @@ import { hasLegalMoves } from './lib/hasLegalMoves';
 // Applies a move to the current game state,
 // validates legality and returns updated state.
 
-type Move = {
-    whiteMove: string;
-    blackMove?: string;
-};
-
 type ApplyMoveInput = {
     pieces: PieceType[];
     currentTurn: Side;
-    moves: Move[];
+    moves: MoveHistoryRow[];
     lastMove: LastMove;
     halfmoveClock: number;
     fullmoveNumber: number;
@@ -39,7 +34,7 @@ type ApplyMoveInput = {
 type ApplyMoveResult = {
     pieces: PieceType[];
     currentTurn: Side;
-    moves: Move[];
+    moves: MoveHistoryRow[];
     lastMove: LastMove;
     halfmoveClock: number;
     fullmoveNumber: number;

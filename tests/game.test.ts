@@ -456,6 +456,7 @@ test('a timed bot turn uses the configured skill and deducts elapsed time from t
     assert.deepEqual(engine.mock.calls[0].arguments[1], { skillLevel: 12 });
     assert.ok(result!.game.clock!.whiteMs <= 50_000);
     assert.equal(result!.game.clock!.blackMs, 30_000);
+    assert.equal(result!.game.moves[0].whiteClockMs, result!.game.clock!.whiteMs);
 });
 
 test('a bot uses its engine even when the position has only one legal move', async t => {
@@ -684,13 +685,17 @@ test('find game accepts only the three presets and defaults to rapid', async t =
     }
 });
 
-function premoveFixture(t: TestContext, overrides: Record<string, unknown> = {}) {
+function premoveFixture(
+    t: TestContext,
+    overrides: Record<string, unknown> = {},
+    premoveMode: 'single' | 'unlimited' = 'unlimited',
+) {
     const { game, findUser, save } = fixture(t, {
         clock: { whiteMs: 30000, blackMs: 10000, deadlineAt: new Date(Date.now() + 30000) },
         ...overrides,
     });
     save.mock.mockImplementation(async () => { game.__v++; return game; });
-    findUser.mock.mockImplementation(async () => ({ premoveMode: 'unlimited' }));
+    findUser.mock.mockImplementation(async () => ({ premoveMode }));
     t.after(() => cancelPremoves(ids.black));
     return {
         game,
@@ -709,7 +714,68 @@ test('a bot move and private reply are committed together with a 100 ms charge',
     assert.equal(game.currentTurn, 'white');
     assert.equal(game.__v, 1);
     assert.equal(game.clock?.blackMs, 9900);
-    assert.deepEqual(game.moves, [{ whiteMove: 'e4', blackMove: 'e5' }]);
+    assert.deepEqual(game.moves, [{
+        whiteMove: 'e4', blackMove: 'e5', whiteClockMs: game.clock?.whiteMs, blackClockMs: 9900,
+    }]);
+});
+
+test('PGN export serves matching plain and clocked variants with the original result', async t => {
+    const { game } = fixture(t, {
+        white: { playerType: 'user', playerId: ids.white, name: 'White "Player"', elo: 814 },
+        black: { playerType: 'user', playerId: ids.black, name: 'Black', elo: 599 },
+        createdAt: new Date('2026-07-25T23:00:00Z'),
+        finishedAt: new Date('2026-07-26T00:02:50Z'),
+        status: 'finished', winner: 'black', finishedReason: 'checkmate', mode: 'rapid',
+        moves: [{ whiteMove: 'f3', blackMove: 'e5', whiteClockMs: 597100, blackClockMs: 598900 },
+            { whiteMove: 'g4', blackMove: 'Qh4#', blackClockMs: 594300 }],
+    });
+    const { status, body } = await request(`/by-id/${ids.game}/pgn`);
+    assert.equal(status, 200);
+    assert.match(body.initialFen, / w KQkq - 0 1$/);
+    assert.match(body.pgn, /\[Site "ChessHub"\]/);
+    assert.ok(body.pgn.includes(String.raw`[White "White \"Player\""]`));
+    assert.match(body.pgn, /\[Date "2026\.07\.25"\]/);
+    assert.match(body.pgn, /\[Result "0-1"\]/);
+    assert.match(body.pgn, /\[WhiteElo "814"\]/);
+    assert.match(body.pgn, /\[BlackElo "599"\]/);
+    assert.match(body.pgn, /\[TimeControl "600"\]/);
+    assert.match(body.pgn, /1\. f3 e5 2\. g4 Qh4# 0-1\n\n$/);
+    assert.doesNotMatch(body.pgn, /%clk|%timestamp|EndTime|Termination|EndReason/);
+    assert.match(body.pgnWithClocks, /f3 \{\[%clk 0:09:57\.1\]\[%timestamp 29\]\} 1\.\.\. e5/);
+    assert.match(body.pgnWithClocks, /Qh4#\s+\{\[%clk 0:09:54\.3\]\[%timestamp 46\]\}\s+0-1\n\n$/);
+    assert.doesNotMatch(body.pgnWithClocks, /g4\s+\{/);
+    const clocked = await request(`/by-id/${ids.game}/pgn?clocks=1&tz=Europe%2FBucharest`);
+    assert.equal(clocked.status, 200);
+    assert.match(clocked.body.pgn, /\[Date "2026\.07\.26"\]/);
+    assert.match(clocked.body.pgn, /%clk/);
+    assert.equal((await request(`/by-id/${ids.game}/pgn?tz=bad-zone`)).status, 400);
+    assert.equal((await request(`/by-id/${ids.game}/pgn?clocks=banana`)).status, 400);
+
+    game.timeControl = '-';
+    const unlimited = await request(`/by-id/${ids.game}/pgn`);
+    assert.match(unlimited.body.pgn, /\[TimeControl "-"\]/);
+    assert.equal(unlimited.body.pgnWithClocks, null);
+    game.timeControl = '1/86400';
+    const daily = await request(`/by-id/${ids.game}/pgn`);
+    assert.match(daily.body.pgn, /\[TimeControl "1\/86400"\]/);
+    assert.doesNotMatch(daily.body.pgnWithClocks, /%timestamp/);
+
+    game.timeControl = undefined;
+    game.status = 'active';
+    game.moves = [{ whiteMove: 'e4', blackMove: 'e5' }, { whiteMove: 'Nf3', whiteClockMs: 595000 }];
+    const partial = await request(`/by-id/${ids.game}/pgn?clocks=1`);
+    assert.match(partial.body.pgn, /Nf3 \{\[%clk 0:09:55\]\}/);
+    assert.doesNotMatch(partial.body.pgn, /%timestamp/);
+
+    game.moves = [{ whiteMove: 'e4' }];
+    const legacy = await request(`/by-id/${ids.game}/pgn`);
+    assert.equal(legacy.body.pgnWithClocks, null);
+    assert.match(legacy.body.pgn, /\[Result "\*"\]/);
+    assert.match(legacy.body.pgn, /1\. e4 \*\n\n$/);
+    const missingClocks = await request(`/by-id/${ids.game}/pgn?clocks=1`);
+    assert.equal(missingClocks.status, 422);
+    assert.match(missingClocks.body.message, /No recorded move times/);
+    assert.equal((await request('/by-id/invalid/pgn')).status, 400);
 });
 
 test('the first impossible premove drops the rest, preserving played moves and clock', async t => {
@@ -741,6 +807,58 @@ test('a legal premove is skipped when only 100 ms remain', async t => {
 });
 
 const kings = [{ id: 'wk1', piece: 'wk', square: 'e1' }, { id: 'bk1', piece: 'bk', square: 'e8' }];
+test('a single capture premove is canceled if its target becomes empty', async t => {
+    const { game, queue } = premoveFixture(t, { pieces: [
+        ...kings, { id: 'br1', piece: 'br', square: 'a8' }, { id: 'wr1', piece: 'wr', square: 'a3' },
+    ] }, 'single');
+    assert.ok(await queue([{ pieceID: 'br1', from: 'a8', targetSquare: 'a3', requiresOccupiedTarget: true }]));
+    await gameService.makeMove(ids.white, ids.game, 'wr1', 'b3');
+    assert.equal(game.currentTurn, 'black');
+    assert.equal(game.pieces.find(p => p.id === 'br1')?.square, 'a8');
+    assert.equal(game.clock?.blackMs, 10000);
+});
+
+test('a capture premove depends on target occupancy when its turn arrives', async t => {
+    for (const replacement of [false, true]) {
+        await t.test(replacement ? 'another enemy piece can be captured' : 'an empty target cancels the tail', async t => {
+            const { game, queue } = premoveFixture(t, { pieces: [
+                ...kings,
+                { id: 'br1', piece: 'br', square: 'a8' }, { id: 'bn1', piece: 'bn', square: 'b8' },
+                { id: 'wr1', piece: 'wr', square: 'a3' }, { id: 'wn1', piece: 'wn', square: 'b1' },
+            ] });
+            assert.ok(await queue([
+                { pieceID: 'bn1', from: 'b8', targetSquare: 'c6' },
+                { pieceID: 'br1', from: 'a8', targetSquare: 'a3', requiresOccupiedTarget: true },
+                { pieceID: 'bn1', from: 'c6', targetSquare: 'd4' },
+            ]));
+            await gameService.makeMove(ids.white, ids.game, 'wr1', 'b3');
+            assert.equal(game.moves[0].blackMove, 'Nc6');
+
+            await gameService.makeMove(ids.white, ids.game, 'wn1', replacement ? 'a3' : 'c3');
+            if (replacement) {
+                assert.equal(game.moves[1].blackMove, 'Rxa3');
+                assert.equal(game.pieces.some(p => p.id === 'wn1'), false);
+            } else {
+                assert.equal(game.currentTurn, 'black');
+                assert.equal(game.clock?.blackMs, 9900);
+                await gameService.makeMove(ids.black, ids.game, 'br1', 'a7');
+            }
+
+            await gameService.makeMove(ids.white, ids.game, 'wr1', 'b4');
+            assert.equal(game.pieces.find(p => p.id === 'bn1')?.square, replacement ? 'd4' : 'c6');
+        });
+    }
+});
+
+test('a premove to an initially empty square can capture an arriving piece', async t => {
+    const { game, queue } = premoveFixture(t, { pieces: [
+        ...kings, { id: 'br1', piece: 'br', square: 'a8' }, { id: 'wn1', piece: 'wn', square: 'b1' },
+    ] });
+    assert.ok(await queue([{ pieceID: 'br1', from: 'a8', targetSquare: 'a3' }]));
+    await gameService.makeMove(ids.white, ids.game, 'wn1', 'a3');
+    assert.equal(game.moves[0].blackMove, 'Rxa3');
+});
+
 test('a queued diagonal pawn capture can become en passant', async t => {
     const { game, queue } = premoveFixture(t, { pieces: [
         ...kings, { id: 'wp5', piece: 'wp', square: 'e2' }, { id: 'bp4', piece: 'bp', square: 'd4' },

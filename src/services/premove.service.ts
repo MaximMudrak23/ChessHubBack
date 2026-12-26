@@ -1,13 +1,19 @@
 import { applyMoveToGameState } from '../chess/applyMoveToGameState';
 import { advanceClock } from '../chess/gameClock';
-import type { PromotionPiece, Square } from '../chess/types/chess.types';
+import type { PromotionPiece, Side, Square } from '../chess/types/chess.types';
 import { GameModel, type GameDocument } from '../models/Game.model';
 import { UserModel } from '../models/User.model';
 import { DEFAULT_PREMOVE_MODE } from '../utils/gameplay';
 
 const PREMOVE_MS = 100;
 type MoveResult = NonNullable<ReturnType<typeof applyMoveToGameState>>;
-type Premove = { pieceID: string; from: Square; targetSquare: Square; promotion?: PromotionPiece };
+type Premove = {
+    pieceID: string;
+    from: Square;
+    targetSquare: Square;
+    promotion?: PromotionPiece;
+    requiresOccupiedTarget?: boolean;
+};
 type Plan = {
     gameId: string;
     socketId: string;
@@ -19,6 +25,15 @@ type Queue = { plan: Plan; authorized: Promise<boolean> };
 // Only the owning socket can cancel a plan. Never attach it to a public game document.
 const queues = new Map<string, Queue>();
 
+function recordClock(move: MoveResult, side: Side, remainingMs: number | undefined): MoveResult {
+    if (remainingMs === undefined) return move;
+    const last = move.moves[move.moves.length - 1];
+    return {
+        ...move,
+        moves: [...move.moves.slice(0, -1), { ...last, [`${side}ClockMs`]: remainingMs }],
+    };
+}
+
 function isSquare(value: unknown): value is Square {
     return typeof value === 'string' && /^[a-h][1-8]$/.test(value);
 }
@@ -28,7 +43,8 @@ function isPremove(value: unknown): value is Premove {
     const move = value as Partial<Premove>;
     return typeof move.pieceID === 'string' && move.pieceID.length > 0 && move.pieceID.length <= 64 &&
         isSquare(move.from) && isSquare(move.targetSquare) && move.from !== move.targetSquare &&
-        (move.promotion === undefined || ['q', 'r', 'b', 'n'].includes(move.promotion));
+        (move.promotion === undefined || ['q', 'r', 'b', 'n'].includes(move.promotion)) &&
+        (move.requiresOccupiedTarget === undefined || typeof move.requiresOccupiedTarget === 'boolean');
 }
 
 function advancePlan(plan: Plan) {
@@ -91,6 +107,7 @@ export async function setPremoves(userId: string, socketId: string, gameId: stri
 // queue only after that write succeeds, including when a bot has to retry a move.
 export async function resolvePremove(game: GameDocument, move: MoveResult, movedAt: number) {
     const clock = game.clock && advanceClock(game.clock, game.currentTurn, movedAt);
+    move = recordClock(move, game.currentTurn, clock?.[game.currentTurn === 'white' ? 'whiteMs' : 'blackMs']);
     const unchanged = { result: move, clock, commit: () => {} };
     const side = move.currentTurn;
     const player = game[side];
@@ -105,7 +122,8 @@ export async function resolvePremove(game: GameDocument, move: MoveResult, moved
     const head = moves[0];
     const timeKey = side === 'white' ? 'whiteMs' : 'blackMs';
     const canPlay = (!clock || clock[timeKey] > PREMOVE_MS) &&
-        move.pieces.some(p => p.id === head.pieceID && p.square === head.from);
+        move.pieces.some(p => p.id === head.pieceID && p.square === head.from) &&
+        (!head.requiresOccupiedTarget || move.pieces.some(p => p.square === head.targetSquare));
     const reply = canPlay ? applyMoveToGameState({
         ...move, pieceID: head.pieceID, targetSquare: head.targetSquare, promotion: head.promotion,
     }) : null;
@@ -116,7 +134,7 @@ export async function resolvePremove(game: GameDocument, move: MoveResult, moved
         clock.deadlineAt = new Date(movedAt + opponentMs);
     }
     return {
-        result: reply ?? move,
+        result: reply ? recordClock(reply, side, clock?.[timeKey]) : move,
         clock,
         commit() {
             const latest = queues.get(userId)?.plan;
@@ -124,7 +142,8 @@ export async function resolvePremove(game: GameDocument, move: MoveResult, moved
             const first = latest.moves[0];
             if (!reply || reply.gameStatus !== 'playing' || latest.moves.length === 1 ||
                 first.pieceID !== head.pieceID || first.from !== head.from ||
-                first.targetSquare !== head.targetSquare || first.promotion !== head.promotion) {
+                first.targetSquare !== head.targetSquare || first.promotion !== head.promotion ||
+                Boolean(first.requiresOccupiedTarget) !== Boolean(head.requiresOccupiedTarget)) {
                 queues.delete(userId);
                 return;
             }

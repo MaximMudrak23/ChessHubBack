@@ -4,7 +4,7 @@ import { BotModel } from '../models/Bot.model';
 import { UserModel } from '../models/User.model';
 import { MatchTicketModel } from '../models/MatchTicket.model';
 import { getPlayerFromTicket } from '../utils/getPlayerFromTicket';
-import { GAME_MODES } from '../chess/types/gameMode.types';
+import { GAME_MODES, GAME_TIME_MS } from '../chess/types/gameMode.types';
 import { createClock } from '../chess/gameClock';
 import { initialPieces } from '../chess/initialPieces';
 import { getRandomSides } from '../utils/getRandomSides';
@@ -107,6 +107,7 @@ class MatchmakingService {
                 black: firstSide === 'white' ? second : first,
                 pieces: initialPieces,
                 mode,
+                timeControl: String(GAME_TIME_MS[mode] / 1000),
                 clock: createClock(mode),
                 status: 'active',
             }], { session });

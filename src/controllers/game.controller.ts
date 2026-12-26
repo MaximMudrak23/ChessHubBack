@@ -4,6 +4,7 @@ import { playerService } from '../services/player.service';
 import { gameService } from '../services/game.service';
 import { isObjectIdOrHexString } from 'mongoose';
 import { serializeGame } from '../chess/gameClock';
+import { exportGamePgn } from '../chess/gamePgn';
 import { DEFAULT_GAME_MODE, isGameMode } from '../chess/types/gameMode.types';
 import type { Square } from '../chess/types/chess.types';
 
@@ -92,6 +93,39 @@ export async function getGameById(req: Request, res: Response) {
         console.log('GET GAME BY ID ERROR:', error);
         if (error.message === 'GAME NOT FOUND') return res.status(404).json({ message: 'Game not found' });
         return res.status(500).json({ message: 'Server error' });
+    }
+}
+
+export async function getGamePgn(req: Request, res: Response) {
+    const id = String(req.params.id);
+    if (!/^[a-f\d]{24}$/i.test(id)) return res.status(400).json({ message: 'Invalid game ID' });
+    const { clocks, tz } = req.query;
+    if (clocks !== undefined && clocks !== '1' && clocks !== '0') {
+        return res.status(400).json({ message: 'Invalid clocks option' });
+    }
+    if (tz !== undefined) {
+        if (typeof tz !== 'string' || !tz || tz.length > 64) {
+            return res.status(400).json({ message: 'Invalid time zone' });
+        }
+        try {
+            new Intl.DateTimeFormat('en', { timeZone: tz });
+        } catch {
+            return res.status(400).json({ message: 'Invalid time zone' });
+        }
+    }
+    try {
+        const game = await gameService.getGameById(id);
+        const exported = exportGamePgn(game, tz);
+        if (clocks === '1') {
+            if (!exported.pgnWithClocks) return res.status(422).json({ message: 'No recorded move times for this game' });
+            return res.status(200).json({ ...exported, pgn: exported.pgnWithClocks });
+        }
+        return res.status(200).json(exported);
+    } catch (error) {
+        if (error instanceof Error && error.message === 'GAME NOT FOUND') {
+            return res.status(404).json({ message: 'Game not found' });
+        }
+        return res.status(500).json({ message: 'Could not export this game' });
     }
 }
 

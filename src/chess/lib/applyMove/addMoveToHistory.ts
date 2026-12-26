@@ -1,12 +1,14 @@
 import type { Side } from '../../types/chess.types';
 
-type Move = {
+export type MoveHistoryRow = {
     whiteMove: string;
     blackMove?: string;
+    whiteClockMs?: number;
+    blackClockMs?: number;
 };
 
 type Args = {
-    moves: Move[];
+    moves: MoveHistoryRow[];
     currentTurn: Side;
     moveLabel: string;
 };

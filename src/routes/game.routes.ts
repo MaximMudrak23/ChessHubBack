@@ -1,10 +1,11 @@
 import { Router } from 'express';
 import { authMiddleware } from '../middleware/auth.middleware';
-import { findGame, cancelSearch, finishGame, getGameById, getActiveGame, getGameHistory, makeMove, getSearchStatus } from '../controllers/game.controller';
+import { findGame, cancelSearch, finishGame, getGameById, getGamePgn, getActiveGame, getGameHistory, makeMove, getSearchStatus } from '../controllers/game.controller';
 
 const router = Router();
 
 router.get('/by-id/:id', getGameById);
+router.get('/by-id/:id/pgn', getGamePgn);
 router.get('/active-game', authMiddleware, getActiveGame);
 router.get('/history', authMiddleware, getGameHistory);
 router.get('/history/:playerId', authMiddleware, getGameHistory);

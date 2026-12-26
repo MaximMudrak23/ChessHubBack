@@ -555,6 +555,7 @@ test('only the waiting player may queue moves, with no public preview or extra c
     for (const client of [white, spectator, guest]) assert.equal(await queue(client, [e5]), false);
     assert.equal(await queue(black, [e5], 1), false);
     assert.equal(await queue(black, [{ ...e5, promotion: 'k' }]), false);
+    assert.equal(await queue(black, [{ ...e5, requiresOccupiedTarget: 'true' }]), false);
     assert.equal(await queue(black, [{ ...e5, targetSquare: 'e9' }]), false);
     assert.equal(await queue(black, [{ pieceID: 'wp5', from: 'e2', targetSquare: 'e4' }]), false);
     assert.equal(await queue(black, [e5, nc6]), false);
@@ -567,7 +568,9 @@ test('only the waiting player may queue moves, with no public preview or extra c
         assert.deepEqual(client.events(), []);
     }
     const first = await gameService.makeMove(ids.owner, ids.game, 'wp5', 'e4');
-    assert.deepEqual(first.game.moves, [{ whiteMove: 'e4', blackMove: 'e5' }]);
+    assert.deepEqual(first.game.moves, [{
+        whiteMove: 'e4', blackMove: 'e5', whiteClockMs: game.clock?.whiteMs, blackClockMs: 9900,
+    }]);
     assert.equal(game.currentTurn, 'white');
     assert.equal(game.clock?.blackMs, 9900);
     assert.equal(game.positionHistory.length, 2);

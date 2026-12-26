@@ -1,6 +1,6 @@
 import { isValidSkillLevel } from '../engines/engineConfig';
 import mongoose from 'mongoose';
-import { GAME_MODES } from '../chess/types/gameMode.types';
+import { GAME_MODES, isPgnTimeControl } from '../chess/types/gameMode.types';
 
 const gamePlayerSchema = new mongoose.Schema({
     playerType: {
@@ -80,6 +80,7 @@ const gameSchema = new mongoose.Schema({
     botRetryAt: { type: Date, select: false },
     botAttempts: { type: Number, select: false },
     mode: { type: String, enum: GAME_MODES },
+    timeControl: { type: String, validate: isPgnTimeControl },
     clock: { type: clockSchema },
     white: {
         type: gamePlayerSchema,
