@@ -34,7 +34,6 @@ export function getPrivateBotDTO(bot: any) {
         ratings,
         engine: bot.engine,
         skillLevel: bot.skillLevel,
-        pgnFiles: bot.pgnFiles,
         status: bot.status,
     };
 }

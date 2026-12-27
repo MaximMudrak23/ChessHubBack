@@ -125,11 +125,6 @@ const botSchema = new mongoose.Schema({
         },
     },
 
-    pgnFiles: {
-        type: [String],
-        default: [],
-    },
-
     status: {
         type: String,
         enum: ['idle', 'searching', 'playing', 'disabled'],
