@@ -6,6 +6,7 @@ import { BotModel } from '../models/Bot.model';
 import { MatchTicketModel } from '../models/MatchTicket.model';
 import { cancelPremoves } from './premove.service';
 import { botQueueService } from './botQueue.service';
+import { getGameSettings } from './gameSettings.service';
 import { getIO, getPlayerRoom, getUserRoom, publishMatchmakingCounts } from '../socket/socket';
 
 type Winner = 'white' | 'black' | 'draw' | null;
@@ -53,6 +54,7 @@ class GameFinalizerService {
     private async updateElo(game: GameDocument, winner: Winner, session: ClientSession) {
         const updatedUsers: { id: string; ratings: GameRatings }[] = [];
         if (winner !== 'white' && winner !== 'black') return updatedUsers;
+        if ((await getGameSettings(session)).unratedGames) return updatedUsers;
 
         const loser = winner === 'white' ? 'black' : 'white';
         for (const [side, change] of [[winner, 24], [loser, -24]] as const) {

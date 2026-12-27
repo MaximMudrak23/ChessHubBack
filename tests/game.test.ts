@@ -8,6 +8,8 @@ import { after, before, beforeEach, test, type TestContext } from 'node:test';
 import express from 'express';
 import mongoose from 'mongoose';
 import gameRoutes from '../src/routes/game.routes';
+import adminRoutes from '../src/routes/admin.routes';
+import { GameSettingsModel } from '../src/models/GameSettings.model';
 import { GameModel } from '../src/models/Game.model';
 import { MatchTicketModel } from '../src/models/MatchTicket.model';
 import { UserModel } from '../src/models/User.model';
@@ -31,6 +33,7 @@ app.set('env', 'test');
 app.use(protectBrowserWrites(CLIENT_ORIGIN));
 app.use(express.json());
 app.use('/game', gameRoutes);
+app.use('/admin', adminRoutes);
 const server = createServer(app);
 let baseURL: string;
 let io: ReturnType<typeof initSocket>;
@@ -63,6 +66,7 @@ function fixture(t: TestContext, overrides: Record<string, unknown> = {}) {
     const save = t.mock.method(game, 'save', async () => game);
     const find = t.mock.method(GameModel, 'findById', async () => game);
     const elo = t.mock.method(UserModel, 'findByIdAndUpdate', async () => null);
+    const gameSettings = t.mock.method(GameSettingsModel.collection, 'findOne', async () => null);
     const findUser = t.mock.method(UserModel, 'findById', async () => null);
     const broadcast = t.mock.fn();
     const emit = t.mock.method(io, 'to', () => ({ emit: broadcast }));
@@ -78,7 +82,7 @@ function fixture(t: TestContext, overrides: Record<string, unknown> = {}) {
         }) };
     });
     t.mock.method(console, 'log', () => {});
-    return { game, save, find, findUser, findAndUpdate, elo, emit, broadcast, botTurn };
+    return { game, save, find, findUser, findAndUpdate, elo, emit, broadcast, botTurn, gameSettings };
 }
 
 async function request(path: string, body?: unknown, userId?: string) {
@@ -273,6 +277,95 @@ for (const [user, winner] of [[ids.white, 'black'], [ids.black, 'white']] as con
         assert.equal(elo.mock.callCount(), 2);
     });
 }
+
+const gameSettingsRoute = '/admin/tools/game-settings';
+
+function settingsRequest(userId?: string, body?: unknown) {
+    return fetch(baseURL + gameSettingsRoute, {
+        method: body === undefined ? 'GET' : 'PATCH',
+        headers: {
+            ...writeHeaders, 'Content-Type': 'application/json',
+            ...(userId ? { Cookie: sessionCookie(userId) } : {}),
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+}
+
+test('game settings require an admin session and a boolean value', async t => {
+    const { findUser, gameSettings } = fixture(t);
+    const write = t.mock.method(GameSettingsModel.collection, 'updateOne', async () => ({ acknowledged: true }));
+    findUser.mock.mockImplementation(async id => ({ role: id === ids.white ? 'admin' : 'user' }));
+
+    for (const body of [undefined, { unratedGames: true }]) {
+        assert.equal((await settingsRequest(undefined, body)).status, 401);
+        assert.equal((await settingsRequest(ids.black, body)).status, 403);
+    }
+    for (const body of [{}, { unratedGames: null }, { unratedGames: 'true' }]) {
+        assert.equal((await settingsRequest(ids.white, body)).status, 400);
+    }
+    assert.equal(gameSettings.mock.callCount(), 0);
+    assert.equal(write.mock.callCount(), 0);
+});
+
+test('the admin switch suppresses rating writes on completion and turning it off restores them', async t => {
+    const { game, save, find, findUser, elo, broadcast, gameSettings } = fixture(t, {
+        mode: 'blitz',
+        moves: [{ whiteMove: 'e4', blackMove: 'e5' }],
+        black: { playerType: 'bot', playerId: ids.black, engine: 'stockfish', elo: 1000 },
+    });
+    let unratedGames: boolean | undefined;
+    findUser.mock.mockImplementation(async () => ({ role: 'admin' }));
+    gameSettings.mock.mockImplementation(async ({ _id }) => {
+        assert.equal(_id, 'global');
+        return unratedGames === undefined ? null : { _id, unratedGames };
+    });
+    t.mock.method(GameSettingsModel.collection, 'updateOne', async (filter, update, options) => {
+        assert.deepEqual(filter, { _id: 'global' });
+        assert.equal(options.upsert, true);
+        unratedGames = update.$set.unratedGames;
+        return { acknowledged: true };
+    });
+    const botSave = t.mock.fn(async () => {});
+    const bot = { _id: game.black.playerId, status: 'playing', save: botSave };
+    t.mock.method(BotModel, 'findById', async () => bot);
+    const botRating = t.mock.method(BotModel, 'findByIdAndUpdate', async () => null);
+    t.mock.method(botQueueService, 'scheduleBotSearch', () => {});
+
+    const initial = await settingsRequest(ids.white);
+    assert.equal(initial.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await initial.json(), { unratedGames: false });
+    assert.deepEqual(await (await settingsRequest(ids.white, { unratedGames: true })).json(), { unratedGames: true });
+    assert.deepEqual(await (await settingsRequest(ids.white)).json(), { unratedGames: true });
+
+    const resignation = { gameId: ids.game, finishedReason: 'resignation' };
+    const result = await request('/finish', resignation, ids.white);
+    assert.equal(result.status, 200);
+    assert.equal(result.body.game.status, 'finished');
+    assert.equal(result.body.game.winner, 'black');
+    assert.ok(game.finishedAt instanceof Date);
+    assert.deepEqual(result.body.game.moves, [{ whiteMove: 'e4', blackMove: 'e5' }]);
+    assert.equal('unratedGames' in result.body.game, false);
+    assert.equal(save.mock.callCount(), 1);
+    assert.equal(bot.status, 'idle');
+    assert.equal(botSave.mock.callCount(), 1);
+    assert.equal(elo.mock.callCount(), 0);
+    assert.equal(botRating.mock.callCount(), 0);
+    assert.equal(broadcast.mock.calls.some(call => call.arguments[0] === 'user:ratings:update'), false);
+
+    assert.deepEqual(await (await settingsRequest(ids.white, { unratedGames: false })).json(), { unratedGames: false });
+    assert.equal((await request('/finish', resignation, ids.white)).status, 200);
+    assert.equal(elo.mock.callCount(), 0);
+
+    const nextGame = new GameModel({
+        _id: ids.game, white: game.white, black: game.black, mode: 'blitz', pieces: initialPieces,
+    });
+    t.mock.method(nextGame, 'save', async () => nextGame);
+    find.mock.mockImplementation(async () => nextGame);
+    bot.status = 'playing';
+    assert.equal((await request('/finish', resignation, ids.white)).status, 200);
+    assert.equal(elo.mock.callCount(), 1);
+    assert.equal(botRating.mock.callCount(), 1);
+});
 
 test('finishing a game persists its date and keeps the starting player ratings', async t => {
     const { game, save, elo } = fixture(t, {

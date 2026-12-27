@@ -1,4 +1,5 @@
 import type { RequestHandler } from 'express';
+import { getGameSettings, setUnratedGames } from '../services/gameSettings.service';
 import { ChessComError, listArchives, readArchive } from '../tools/chessComGameExporter';
 
 function chessComHandler(action: 'archives' | 'games'): RequestHandler {
@@ -24,3 +25,27 @@ function chessComHandler(action: 'archives' | 'games'): RequestHandler {
 
 export const getChessComArchives = chessComHandler('archives');
 export const getChessComGames = chessComHandler('games');
+
+export const getAdminGameSettings: RequestHandler = async (_, res) => {
+    try {
+        res.set('Cache-Control', 'no-store').json(await getGameSettings());
+    } catch (error) {
+        console.log('GET GAME SETTINGS ERROR:', error);
+        res.status(500).json({ message: 'Server error' });
+    }
+};
+
+export const updateAdminGameSettings: RequestHandler = async (req, res) => {
+    const { unratedGames } = req.body ?? {};
+    if (typeof unratedGames !== 'boolean') {
+        res.status(400).json({ message: 'unratedGames must be a boolean' });
+        return;
+    }
+
+    try {
+        res.json(await setUnratedGames(unratedGames));
+    } catch (error) {
+        console.log('UPDATE GAME SETTINGS ERROR:', error);
+        res.status(500).json({ message: 'Server error' });
+    }
+};
