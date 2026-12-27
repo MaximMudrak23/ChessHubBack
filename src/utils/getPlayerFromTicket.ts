@@ -16,8 +16,6 @@ export async function getPlayerFromTicket(ticket: InstanceType<typeof MatchTicke
         playerId: entity._id,
         name: entity.name,
         elo: ticket.elo,
-        avatarURL: entity.avatarURL,
-        avatarFrameURL: entity.avatarFrameURL,
         userIcons: getPlayerIconsDTO(entity),
         skillLevel: ticket.ownerType === 'bot' && 'skillLevel' in entity ? entity.skillLevel : null,
         engine: ticket.ownerType === 'bot' && 'engine' in entity ? entity.engine : null,

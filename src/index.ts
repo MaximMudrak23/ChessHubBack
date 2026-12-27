@@ -1,5 +1,5 @@
+import 'dotenv/config';
 import express from 'express';
-import dotenv from 'dotenv';
 import path from 'node:path';
 import { createServer } from 'node:http';
 
@@ -12,14 +12,14 @@ import gameRoutes from './routes/game.routes';
 import { getClientOrigin } from './config/session';
 import { browserCors, protectBrowserWrites } from './middleware/browser.middleware';
 import { SessionModel } from './models/Session.model';
+import { AvatarCleanupModel } from './models/AvatarCleanup.model';
 import { connectDB } from './config/db';
 import { UserModel } from './models/User.model';
 import { gameClockService } from './services/gameClock.service';
 import { botWorkerService } from './services/botWorker.service';
 import { botQueueService } from './services/botQueue.service';
 import { initSocket } from './socket/socket';
-
-dotenv.config();
+import { avatarCleanupService } from './services/avatarCleanup.service';
 
 const app = express();
 const server = createServer(app);
@@ -51,7 +51,7 @@ app.get('/', (_, res) => {
 async function start() {
     try {
         await connectDB();
-        await Promise.all([UserModel.init(), SessionModel.init()]);
+        await Promise.all([UserModel.init(), SessionModel.init(), AvatarCleanupModel.init()]);
 
         initSocket(server, clientOrigin);
 
@@ -62,6 +62,7 @@ async function start() {
             gameClockService.start();
             botWorkerService.start();
             botQueueService.start();
+            avatarCleanupService.start();
         });
 
     } catch (error) {

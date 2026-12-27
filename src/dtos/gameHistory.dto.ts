@@ -17,15 +17,20 @@ export type GameHistoryRecord = {
     finishedAt: Date;
 };
 
-function getHistoryPlayerDTO(player: HistoryPlayer) {
+function getHistoryPlayerDTO(player: HistoryPlayer, avatarURL: string | null) {
     return {
+        playerId: String(player.playerId),
+        playerType: player.playerType,
         name: player.name ?? null,
-        avatarURL: player.avatarURL ?? null,
+        avatarURL,
         elo: player.elo ?? null,
     };
 }
 
-export function getGameHistoryDTO(game: GameHistoryRecord, id: string, playerType: HistoryPlayer['playerType'] = 'user') {
+export function getGameHistoryDTO(
+    game: GameHistoryRecord, id: string, playerType: HistoryPlayer['playerType'],
+    avatar: (player: HistoryPlayer) => { avatarURL: string | null },
+) {
     const playerSide = game.white.playerType === playerType && String(game.white.playerId) === id
         ? 'white'
         : 'black';
@@ -33,8 +38,8 @@ export function getGameHistoryDTO(game: GameHistoryRecord, id: string, playerTyp
 
     return {
         id: String(game._id),
-        white: getHistoryPlayerDTO(game.white),
-        black: getHistoryPlayerDTO(game.black),
+        white: getHistoryPlayerDTO(game.white, avatar(game.white).avatarURL),
+        black: getHistoryPlayerDTO(game.black, avatar(game.black).avatarURL),
         result,
         movesCount: game.movesCount,
         finishedAt: game.finishedAt.toISOString(),

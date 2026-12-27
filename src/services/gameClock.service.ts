@@ -2,6 +2,7 @@ import { GameModel, type GameDocument } from '../models/Game.model';
 import { getIO } from '../socket/socket';
 import { gameFinalizerService } from './gameFinalizer.service';
 import { runGameAction } from './gameActions';
+import { serializeGame } from '../chess/gameClock';
 
 class GameClockService {
     private timer?: ReturnType<typeof setTimeout>;
@@ -15,7 +16,7 @@ class GameClockService {
             winner: game.currentTurn === 'white' ? 'black' : 'white',
             finishedReason: 'timeout',
         });
-        getIO().to(String(game._id)).emit('game:update', game);
+        getIO().to(String(game._id)).emit('game:update', serializeGame(game));
         return true;
     }
 

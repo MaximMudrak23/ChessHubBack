@@ -1,6 +1,8 @@
 import { UserModel } from "../models/User.model";
 import { getSelfUserDTO } from "../dtos/user.dto";
 import { uploadAvatarToCloudinary } from '../utils/uploadAvatar';
+import { enqueueAvatarCleanup, getAvatarPublicId } from './avatarCleanup.service';
+import { publishPlayerAvatar } from '../socket/socket';
 import type { Appearance } from '../utils/appearance';
 import { cancelPremoves } from './premove.service';
 import type { GameplaySettings } from '../utils/gameplay';
@@ -61,13 +63,19 @@ class UserService {
         if (!fileBuffer && !frameChanged) return getSelfUserDTO(existingUser);
 
         if (fileBuffer) {
-            const avatarURL = await uploadAvatarToCloudinary(userID, fileBuffer);
+            const avatarURL = await uploadAvatarToCloudinary(userID, fileBuffer, undefined, existingUser.avatarURL);
             existingUser.avatarURL = avatarURL;
         }
 
         if (frameChanged) existingUser.avatarFrameURL = avatarFrameURL;
 
-        await existingUser.save();
+        try {
+            await existingUser.save();
+        } catch (error) {
+            if (fileBuffer) await enqueueAvatarCleanup(getAvatarPublicId(existingUser.avatarURL, userID), true);
+            throw error;
+        }
+        publishPlayerAvatar('user', userID, existingUser.avatarURL, existingUser.avatarFrameURL);
         return getSelfUserDTO(existingUser);
     }
 

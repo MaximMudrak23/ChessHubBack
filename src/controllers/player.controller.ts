@@ -2,6 +2,7 @@ import { isObjectIdOrHexString } from 'mongoose';
 import { Response } from "express";
 import { AuthRequest } from "../middleware/auth.middleware";
 import { playerService } from "../services/player.service";
+import { gameWithCurrentAvatars } from '../services/playerAvatars.service';
 
 export async function searchPlayers(req: AuthRequest, res: Response) {
     try {
@@ -43,7 +44,7 @@ export async function getPlayerActiveGame(req: AuthRequest, res: Response) {
         const activeGame = await playerService.getActiveGameByPlayerId(id);
 
         return res.status(200).json({
-            game: activeGame ?? null,
+            game: activeGame ? await gameWithCurrentAvatars(activeGame) : null,
         });
     } catch (error) {
         console.log('GET PLAYER ACTIVE GAME ERROR:', error);

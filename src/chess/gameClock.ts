@@ -22,8 +22,11 @@ export function advanceClock(clock: GameClock, moved: Side, now: number) {
 }
 
 export function serializeGame(game: GameDocument) {
+    const data = game.toObject();
     return {
-        ...game.toObject(),
+        ...data,
+        white: { ...data.white, avatarURL: null, avatarFrameURL: null },
+        black: { ...data.black, avatarURL: null, avatarFrameURL: null },
         ...(game.clock && { serverTime: Date.now() }),
     };
 }

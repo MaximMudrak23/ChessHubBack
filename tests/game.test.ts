@@ -38,7 +38,11 @@ const server = createServer(app);
 let baseURL: string;
 let io: ReturnType<typeof initSocket>;
 
-beforeEach(t => { stubSessionStore(t); });
+beforeEach(t => {
+    stubSessionStore(t);
+    t.mock.method(UserModel, 'find', () => ({ lean: async () => [] }));
+    t.mock.method(BotModel, 'find', () => ({ lean: async () => [] }));
+});
 
 before(async () => {
     io = initSocket(server);
@@ -480,6 +484,24 @@ test('participant cannot submit a human move during the bot turn', async t => {
     const { save } = fixture(t, { currentTurn: 'black', black: { playerType: 'bot', playerId: ids.black } });
     assert.equal((await request('/move', { ...move, pieceID: 'bp5', targetSquare: 'e5' }, ids.white)).status, 403);
     assert.equal(save.mock.callCount(), 0);
+});
+
+test('opening an old game uses current avatar and frame URLs, with defaults for missing players', async t => {
+    fixture(t, {
+        status: 'finished',
+        white: { playerType: 'user', playerId: ids.white, avatarURL: '/old-user.png', avatarFrameURL: '/old-frame.png' },
+        black: { playerType: 'bot', playerId: ids.black, avatarURL: '/deleted-bot.png', avatarFrameURL: '/deleted-frame.png' },
+    });
+    t.mock.method(UserModel, 'find', () => ({
+        lean: async () => [{ _id: ids.white, avatarURL: '/new-user.png', avatarFrameURL: '/new-frame.png' }],
+    }));
+    const result = await request(`/by-id/${ids.game}`);
+    assert.equal(result.status, 200);
+    assert.equal(result.body.game.avatarsCurrent, true);
+    assert.equal(result.body.game.white.avatarURL, '/new-user.png');
+    assert.equal(result.body.game.white.avatarFrameURL, '/new-frame.png');
+    assert.equal(result.body.game.black.avatarURL, null);
+    assert.equal(result.body.game.black.avatarFrameURL, null);
 });
 
 test('authenticated active-game lookup only reads the requesting user game', async t => {

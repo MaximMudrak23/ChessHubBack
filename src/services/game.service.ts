@@ -17,6 +17,7 @@ import { gameClockService } from './gameClock.service';
 import { gameFinalizerService } from "./gameFinalizer.service";
 import mongoose, { Types, type ClientSession } from 'mongoose';
 import { getGameHistoryDTO, type GameHistoryRecord } from '../dtos/gameHistory.dto';
+import { readPlayerAvatars } from './playerAvatars.service';
 
 class GameService {
     private getUserSide(game: InstanceType<typeof GameModel>, userID: string): Side {
@@ -154,7 +155,7 @@ class GameService {
 
         getIO()
             .to(existingGame._id.toString())
-            .emit('game:update', existingGame);
+            .emit('game:update', serializeGame(existingGame));
 
         const updatedUser = await UserModel.findById(userID);
 
@@ -193,12 +194,10 @@ class GameService {
                     'white.playerType': 1,
                     'white.playerId': 1,
                     'white.name': 1,
-                    'white.avatarURL': 1,
                     'white.elo': 1,
                     'black.playerType': 1,
                     'black.playerId': 1,
                     'black.name': 1,
-                    'black.avatarURL': 1,
                     'black.elo': 1,
                     winner: 1,
                     finishedAt: { $ifNull: ['$finishedAt', '$updatedAt'] },
@@ -218,8 +217,10 @@ class GameService {
         ]);
 
         const total = history?.total[0]?.count ?? 0;
+        const games = history?.games ?? [];
+        const avatar = await readPlayerAvatars(games.flatMap(game => [game.white, game.black]));
         return {
-            games: (history?.games ?? []).map(game => getGameHistoryDTO(game, id, playerType)),
+            games: games.map(game => getGameHistoryDTO(game, id, playerType, avatar)),
             pagination: {
                 page,
                 limit,

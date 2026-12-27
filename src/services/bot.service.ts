@@ -83,7 +83,7 @@ export class BotService {
                     finishedReason: status,
                     botLeaseToken: token,
                 });
-                getIO().to(gameId).emit('game:update', game);
+                getIO().to(gameId).emit('game:update', serializeGame(game));
                 return { game, gameStatus: status };
             }
             const version = game.__v;

@@ -4,6 +4,7 @@ import { playerService } from '../services/player.service';
 import { gameService } from '../services/game.service';
 import { isObjectIdOrHexString } from 'mongoose';
 import { serializeGame } from '../chess/gameClock';
+import { gameWithCurrentAvatars } from '../services/playerAvatars.service';
 import { exportGamePgn } from '../chess/gamePgn';
 import { DEFAULT_GAME_MODE, isGameMode } from '../chess/types/gameMode.types';
 import type { Square } from '../chess/types/chess.types';
@@ -17,7 +18,7 @@ export async function findGame(req: AuthRequest, res: Response) {
         if (!isGameMode(mode)) return res.status(400).json({ message: 'Invalid game mode' });
         const result = await gameService.findGame(userID, mode);
 
-        return res.status(200).json(result.status === 'searching' ? result : { ...result, game: serializeGame(result.game) });
+        return res.status(200).json(result.status === 'searching' ? result : { ...result, game: await gameWithCurrentAvatars(result.game) });
     } catch (error: any) {
         console.log('FIND GAME ERROR:', error);
         if (error.message === 'USER NOT FOUND') return res.status(404).json({ message: 'User not found' });
@@ -56,7 +57,7 @@ export async function finishGame(req: AuthRequest, res: Response) {
 
         return res.status(200).json({
             message: 'Game finished',
-            game: result.game,
+            game: serializeGame(result.game),
             user: result.user,
         });
     } catch (error: any) {
@@ -88,7 +89,7 @@ export async function getGameById(req: Request, res: Response) {
 
         const existingGame = await gameService.getGameById(id);
 
-        return res.status(200).json({ game: serializeGame(existingGame) });
+        return res.status(200).json({ game: await gameWithCurrentAvatars(existingGame) });
     } catch (error: any) {
         console.log('GET GAME BY ID ERROR:', error);
         if (error.message === 'GAME NOT FOUND') return res.status(404).json({ message: 'Game not found' });
@@ -136,7 +137,7 @@ export async function getActiveGame(req: AuthRequest, res: Response) {
 
         const activeGame = await gameService.getActiveGame(userID);
 
-        return res.status(200).json({ game: activeGame ? serializeGame(activeGame) : null });
+        return res.status(200).json({ game: activeGame ? await gameWithCurrentAvatars(activeGame) : null });
     } catch (error) {
         console.log('GET ACTIVE GAME ERROR:', error);
         return res.status(500).json({ message: 'Server error' });

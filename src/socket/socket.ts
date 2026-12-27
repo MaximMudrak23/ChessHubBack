@@ -8,6 +8,15 @@ import { gameService } from '../services/game.service';
 import { getMatchmakingCounts } from '../services/matchmakingCounts';
 
 const matchmakingCountsRoom = 'matchmaking:counts';
+const avatarUpdatesRoom = 'players:avatar-updates';
+
+export function publishPlayerAvatar(
+    playerType: 'user' | 'bot', playerId: string, avatarURL?: string | null, avatarFrameURL?: string | null,
+) {
+    io?.to(avatarUpdatesRoom).emit('player:avatar:update', {
+        playerType, playerId, avatarURL: avatarURL || null, avatarFrameURL: avatarFrameURL || null,
+    });
+}
 let publishingCounts = false;
 let countsChanged = false;
 
@@ -130,7 +139,7 @@ export function initSocket(server: HttpServer, clientOrigin = getClientOrigin())
             if (!socket.connected) return;
             const id: string = socket.data.sessionId;
             const firstConnection = !isUserOnline(userId);
-            socket.join([getUserRoom(userId), sessionRoom(id)]);
+            socket.join([getUserRoom(userId), sessionRoom(id), avatarUpdatesRoom]);
             if (firstConnection) publishPresence(userId, true);
             // Cover revocation racing the handshake, before the socket was in the session room.
             void findActiveSession(id).then(session => {

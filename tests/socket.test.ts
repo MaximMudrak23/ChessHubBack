@@ -407,6 +407,8 @@ test('unwatching a profile or leaving matchmaking does not remove personal statu
 
 test('a spectator can load a profile, open its game and receive real moves without mutation rights', async t => {
     fixture(t);
+    t.mock.method(UserModel, 'find', () => ({ lean: async () => [] }));
+    t.mock.method(BotModel, 'find', () => ({ lean: async () => [] }));
     const game = new GameModel({
         _id: ids.game,
         white: { playerType: 'user', playerId: ids.owner },

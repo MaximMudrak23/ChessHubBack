@@ -9,7 +9,8 @@ import { getPrivateUserDTO } from '../dtos/user.dto';
 import { getPrivateBotDTO } from '../dtos/bot.dto';
 import { botQueueService } from './botQueue.service';
 import { GameModel } from '../models/Game.model';
-import { disconnectUserSessions, publishMatchmakingCounts, publishPresence } from '../socket/socket';
+import { disconnectUserSessions, publishMatchmakingCounts, publishPlayerAvatar, publishPresence } from '../socket/socket';
+import { avatarCleanupService, enqueueAvatarCleanup, getAvatarPublicId } from './avatarCleanup.service';
 import { uploadAvatarToCloudinary } from '../utils/uploadAvatar';
 
 type EngineType = 'stockfish' | 'komodo' | 'dragon' | 'reckless';
@@ -22,12 +23,18 @@ class AdminService {
     }
 
     async deleteUser(userID: string) {
-        const existingUser = await UserModel.findByIdAndDelete(userID);
-        if (!existingUser) throw new Error('USER NOT FOUND');
-        disconnectUserSessions(String(existingUser._id));
-        await SessionModel.deleteMany({ userId: existingUser._id });
-        const { deletedCount } = await MatchTicketModel.deleteMany({ ownerType: 'user', ownerId: existingUser._id });
+        const { user, deletedCount } = await mongoose.connection.transaction(async session => {
+            const user = await UserModel.findByIdAndDelete(userID, { session });
+            if (!user) throw new Error('USER NOT FOUND');
+            await enqueueAvatarCleanup(getAvatarPublicId(user.avatarURL, String(user._id)), true, session);
+            await SessionModel.deleteMany({ userId: user._id }, { session });
+            const { deletedCount } = await MatchTicketModel.deleteMany({ ownerType: 'user', ownerId: user._id }, { session });
+            return { user, deletedCount };
+        });
+        disconnectUserSessions(String(user._id));
+        publishPlayerAvatar('user', String(user._id));
         if (deletedCount > 0) void publishMatchmakingCounts();
+        void avatarCleanupService.tick();
         return true;
     }
 
@@ -55,7 +62,12 @@ class AdminService {
             );
         }
 
-        await newBot.save();
+        try {
+            await newBot.save();
+        } catch (error) {
+            await enqueueAvatarCleanup(getAvatarPublicId(newBot.avatarURL, `bots/${newBot._id}`), true);
+            throw error;
+        }
         botQueueService.scheduleBotSearch(newBot._id.toString());
         return getPrivateBotDTO(newBot);
     }
@@ -73,10 +85,19 @@ class AdminService {
                 `bots/${existingBot._id}`,
                 fileBuffer,
                 ['jpg', 'jpeg', 'png', 'webp', 'gif'],
+                existingBot.avatarURL,
             );
         }
 
-        await existingBot.save();
+        try {
+            await existingBot.save();
+        } catch (error) {
+            if (fileBuffer) await enqueueAvatarCleanup(getAvatarPublicId(existingBot.avatarURL, `bots/${existingBot._id}`), true);
+            throw error;
+        }
+        if (fileBuffer) {
+            publishPlayerAvatar('bot', String(existingBot._id), existingBot.avatarURL, existingBot.avatarFrameURL);
+        }
         return getPrivateBotDTO(existingBot);
     }
 
@@ -94,13 +115,16 @@ class AdminService {
                 ],
             }).session(session);
             if (activeGame) throw new Error('BOT HAS ACTIVE GAME');
+            await enqueueAvatarCleanup(getAvatarPublicId(bot.avatarURL, `bots/${bot._id}`), true, session);
             const tickets = await MatchTicketModel.deleteMany({ ownerType: 'bot', ownerId: bot._id }, { session });
             return { bot, deletedCount: tickets.deletedCount };
         });
 
         const id = String(bot._id);
         publishPresence(id, false);
+        publishPlayerAvatar('bot', id);
         if (deletedCount > 0) void publishMatchmakingCounts();
+        void avatarCleanupService.tick();
         return true;
     }
 

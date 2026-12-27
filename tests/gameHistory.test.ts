@@ -23,7 +23,11 @@ app.use('/game', gameRoutes);
 const server = createServer(app);
 let baseURL: string;
 
-beforeEach(t => { stubSessionStore(t); });
+beforeEach(t => {
+    stubSessionStore(t);
+    t.mock.method(UserModel, 'find', () => ({ lean: async () => [] }));
+    t.mock.method(BotModel, 'find', () => ({ lean: async () => [] }));
+});
 
 before(async () => {
     server.listen(0, '127.0.0.1');
@@ -99,8 +103,8 @@ for (const userSide of ['white', 'black'] as const) {
             assert.deepEqual(result.body, {
                 games: [{
                     id: String(ids.game),
-                    white: { name: 'White at start', avatarURL: '/white.png', elo: 1200 },
-                    black: { name: 'Black at start', avatarURL: '/black.png', elo: 1300 },
+                    white: { playerId: String(ids.white), playerType: 'user', name: 'White at start', avatarURL: null, elo: 1200 },
+                    black: { playerId: String(ids.black), playerType: 'user', name: 'Black at start', avatarURL: null, elo: 1300 },
                     result: winner === 'draw' ? 'draw' : winner === userSide ? 'win' : 'loss',
                     movesCount: 23,
                     finishedAt: '2026-11-18T12:30:00.000Z',
@@ -111,19 +115,27 @@ for (const userSide of ['white', 'black'] as const) {
     }
 }
 
-test('history uses stored snapshots for users and bots without reading current profiles', async t => {
+test('history reads the latest bot avatar and falls back when a user was deleted', async t => {
     const game = record({
-        black: { playerType: 'bot', playerId: ids.black, name: 'Bot at start', avatarURL: '/bot.png', elo: 1400 },
+        black: { playerType: 'bot', playerId: ids.black, name: 'Bot at start', avatarURL: '/old-bot.png', elo: 1400 },
     });
-    t.mock.method(GameModel, 'aggregate', async () => [{ games: [game], total: [{ count: 1 }] }]);
-    const user = t.mock.method(UserModel, 'findById', () => { throw new Error('Must use game snapshot'); });
-    const bot = t.mock.method(BotModel, 'findById', () => { throw new Error('Must use game snapshot'); });
+    let botURL = '/current-bot.png';
+    t.mock.method(GameModel, 'aggregate', async () => [{ games: [game, game], total: [{ count: 2 }] }]);
+    const bots = t.mock.method(BotModel, 'find', () => ({
+        lean: async () => [{ _id: ids.black, avatarURL: botURL }],
+    }));
     const response = await request();
     assert.equal(response.status, 200);
-    assert.equal(response.body.games[0].black.elo, 1400);
-    assert.equal(response.body.games[0].black.name, 'Bot at start');
-    assert.equal(user.mock.callCount(), 0);
-    assert.equal(bot.mock.callCount(), 0);
+    for (const saved of response.body.games) {
+        assert.equal(saved.black.avatarURL, '/current-bot.png');
+        assert.equal(saved.black.elo, 1400);
+        assert.equal(saved.black.name, 'Bot at start');
+        assert.equal(saved.white.avatarURL, null);
+    }
+    assert.equal(bots.mock.callCount(), 1);
+    assert.deepEqual(bots.mock.calls[0].arguments[0], { _id: { $in: [String(ids.black)] } });
+    botURL = '/recropped-bot.png';
+    assert.equal((await request()).body.games[0].black.avatarURL, '/recropped-bot.png');
 });
 
 test('history keeps missing historical profile fields explicit and preserves a zero rating', async t => {
@@ -131,7 +143,9 @@ test('history keeps missing historical profile fields explicit and preserves a z
     t.mock.method(GameModel, 'aggregate', async () => [{ games: [game], total: [{ count: 1 }] }]);
     const result = await request();
     assert.equal(result.status, 200);
-    assert.deepEqual(result.body.games[0].white, { name: null, avatarURL: null, elo: 0 });
+    assert.deepEqual(result.body.games[0].white, {
+        playerId: String(ids.white), playerType: 'user', name: null, avatarURL: null, elo: 0,
+    });
     assert.equal(result.body.games[0].movesCount, 0);
 });
 
