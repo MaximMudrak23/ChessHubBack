@@ -3,7 +3,8 @@ import type { IncomingMessage, Server as HttpServer, ServerResponse } from 'node
 import { getClientOrigin } from '../config/session';
 import { findActiveSession } from '../services/session.service';
 import { getSessionId } from '../utils/sessionCookie';
-import { cancelPremoves, setPremoves } from '../services/premove.service';
+import { cancelPremoves } from '../services/premove.service';
+import { gameService } from '../services/game.service';
 import { getMatchmakingCounts } from '../services/matchmakingCounts';
 
 const matchmakingCountsRoom = 'matchmaking:counts';
@@ -178,10 +179,15 @@ export function initSocket(server: HttpServer, clientOrigin = getClientOrigin())
 
         socket.on('game:premoves', async (data, acknowledge) => {
             const gameId = parseId(data?.gameId);
-            const allowed = userId && gameId && socket.rooms.has(gameId) &&
+            if (!userId || !gameId) {
+                if (typeof acknowledge === 'function') acknowledge(false, 'rejected');
+                return;
+            }
+            const isCurrent = () => socket.connected && socket.rooms.has(gameId) &&
                 (expiresAt === undefined || expiresAt > Date.now());
-            const accepted = allowed && await setPremoves(userId, socket.id, gameId, data.version, data.moves);
-            if (typeof acknowledge === 'function') acknowledge(Boolean(accepted));
+            const status = await gameService.queuePremoves(userId, socket.id, gameId, data.version, data.moves, isCurrent)
+                .catch(() => 'rejected' as const);
+            if (typeof acknowledge === 'function') acknowledge(status !== 'rejected', status);
         });
         socket.on('game:leave', value => {
             const gameId = parseId(value);

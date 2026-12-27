@@ -1,6 +1,7 @@
 import { GameModel, type GameDocument } from '../models/Game.model';
 import { getIO } from '../socket/socket';
 import { gameFinalizerService } from './gameFinalizer.service';
+import { runGameAction } from './gameActions';
 
 class GameClockService {
     private timer?: ReturnType<typeof setTimeout>;
@@ -23,7 +24,12 @@ class GameClockService {
         const games = await GameModel.find({ status: 'active', 'clock.deadlineAt': { $lte: now } })
             .sort({ 'clock.deadlineAt': 1 }).limit(50);
 
-        const results = await Promise.allSettled(games.map(game => this.expireIfDue(game, now.getTime())));
+        const results = await Promise.allSettled(games.map(game =>
+            runGameAction(String(game._id), async () => {
+                const current = await GameModel.findById(game._id);
+                if (current) await this.expireIfDue(current, now.getTime());
+            })
+        ));
         for (const result of results) {
             // A move or another worker may have committed against the same snapshot.
             if (result.status === 'rejected' && result.reason?.name !== 'VersionError') throw result.reason;

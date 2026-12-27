@@ -9,7 +9,8 @@ import type { LastMove, Square, PromotionPiece, Side } from "../chess/types/ches
 import { normalizePieces } from "../chess/lib/normalizePieces";
 import { getIO, getUserRoom, publishMatchmakingCounts } from "../socket/socket";
 import { getGameStatus } from "../chess/lib/applyMove/getGameStatus";
-import { resolvePremove } from './premove.service';
+import { canPlayPremove, resolvePremove, setPremoves } from './premove.service';
+import { runGameAction } from './gameActions';
 import { serializeGame } from '../chess/gameClock';
 import { DEFAULT_GAME_MODE, GAME_MODES, getRatings, type GameMode } from '../chess/types/gameMode.types';
 import { gameClockService } from './gameClock.service';
@@ -110,6 +111,10 @@ class GameService {
         finishedReason: string
     ) {
         const receivedAt = Date.now();
+        return runGameAction(gameId, () => this.finishCurrentGame(userID, gameId, finishedReason, receivedAt));
+    }
+
+    private async finishCurrentGame(userID: string, gameId: string, finishedReason: string, receivedAt: number) {
         const existingGame = await GameModel.findById(gameId);
         if (!existingGame) throw new Error('GAME NOT FOUND');
 
@@ -245,9 +250,37 @@ class GameService {
         promotion?: PromotionPiece
     ) {
         const receivedAt = Date.now();
-        const existingGame = await GameModel.findById(gameId);
-        if (!existingGame) throw new Error('GAME NOT FOUND');
-        const userSide = this.getUserSide(existingGame, userID);
+        return runGameAction(gameId, async () => {
+            const game = await GameModel.findById(gameId);
+            if (!game) throw new Error('GAME NOT FOUND');
+            const moved = await this.applyPlayerMove(game, this.getUserSide(game, userID), pieceID, targetSquare, promotion, receivedAt);
+            if (!moved) throw new Error('ILLEGAL MOVE');
+            return moved;
+        });
+    }
+
+    queuePremoves(userID: string, socketId: string, gameId: string, version: unknown, moves: unknown, isCurrent: () => boolean) {
+        const receivedAt = Date.now();
+        return setPremoves(userID, socketId, gameId, version, moves, {
+            isCurrent,
+            playLate: async (move, expectedVersion) => {
+                const game = await GameModel.findById(gameId);
+                if (!game || game.status !== 'active' || game.__v !== expectedVersion || !isCurrent()) return null;
+
+                const side = this.getUserSide(game, userID);
+                if (game.currentTurn !== side || !canPlayPremove(game.pieces, move)) return null;
+
+                const result = await this.applyPlayerMove(game, side, move.pieceID, move.targetSquare, move.promotion, receivedAt);
+                if (!result || result.gameStatus === 'timeout') return null;
+                return { version: game.__v, waiting: result.gameStatus === 'playing' && game.currentTurn !== side };
+            },
+        });
+    }
+
+    private async applyPlayerMove(
+        existingGame: InstanceType<typeof GameModel>, userSide: Side,
+        pieceID: string, targetSquare: Square, promotion: PromotionPiece | undefined, receivedAt: number,
+    ) {
         if (existingGame.status !== 'active') throw new Error('GAME NOT ACTIVE');
         if (await gameClockService.expireIfDue(existingGame, receivedAt)) {
             return { game: serializeGame(existingGame), gameStatus: 'timeout' as const };
@@ -269,9 +302,9 @@ class GameService {
             promotion,
         });
 
-        if (!moveResult) throw new Error('ILLEGAL MOVE');
+        if (!moveResult) return null;
 
-        const { result, clock, commit } = await resolvePremove(existingGame, moveResult, receivedAt);
+        const { result, clock, commit } = resolvePremove(existingGame, moveResult, receivedAt);
         if (clock && result.gameStatus === 'playing') existingGame.set('clock', clock);
         existingGame.pieces = result.pieces as any;
         existingGame.currentTurn = result.currentTurn;
@@ -298,7 +331,7 @@ class GameService {
             await existingGame.save();
         }
 
-        commit();
+        commit(existingGame.__v);
         const game = { ...serializeGame(existingGame), moveMeta: result.moveMeta };
         getIO().to(existingGame._id.toString()).emit('game:update', game);
         return { game, gameStatus: result.gameStatus };

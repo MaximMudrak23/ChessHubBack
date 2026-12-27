@@ -8,6 +8,7 @@ import { normalizePieces } from '../chess/lib/normalizePieces';
 import type { LastMove } from '../chess/types/chess.types';
 import { getIO } from '../socket/socket';
 import { resolvePremove } from './premove.service';
+import { runGameAction } from './gameActions';
 import { serializeGame } from '../chess/gameClock';
 import { gameClockService } from './gameClock.service';
 import { gameFinalizerService } from './gameFinalizer.service';
@@ -90,110 +91,112 @@ export class BotService {
             const engine = createEngine(engineType);
             const move = await engine.getBestMove(fen, { skillLevel: activePlayer.skillLevel ?? 5 });
 
-            const freshGame = await GameModel.findById(gameId);
-            if (!freshGame) throw new Error('GAME NOT FOUND');
-            if (freshGame.status !== 'active') return null;
-            if (freshGame.__v !== version) return null;
-            if (freshGame.currentTurn !== turn) return null;
+            return await runGameAction(gameId, async () => {
+                const freshGame = await GameModel.findById(gameId);
+                if (!freshGame) throw new Error('GAME NOT FOUND');
+                if (freshGame.status !== 'active') return null;
+                if (freshGame.__v !== version) return null;
+                if (freshGame.currentTurn !== turn) return null;
 
-            const freshActivePlayer = freshGame.currentTurn === 'white'
-                ? freshGame.white
-                : freshGame.black;
+                const freshActivePlayer = freshGame.currentTurn === 'white'
+                    ? freshGame.white
+                    : freshGame.black;
 
-            if (freshActivePlayer.playerType !== 'bot') return null;
+                if (freshActivePlayer.playerType !== 'bot') return null;
 
-            const freshPieces = normalizePieces(freshGame.pieces);
+                const freshPieces = normalizePieces(freshGame.pieces);
 
-            const parsedMove = applyEngineMove({
-                move,
-                pieces: freshPieces,
-            });
-
-            if (!parsedMove) throw new Error('ENGINE_UNPARSABLE_MOVE');
-
-            const moveResult = applyMoveToGameState({
-                pieces: freshPieces,
-                currentTurn: freshGame.currentTurn as any,
-                moves: freshGame.moves as any,
-                lastMove: freshGame.lastMove as any,
-                halfmoveClock: freshGame.halfmoveClock,
-                fullmoveNumber: freshGame.fullmoveNumber,
-                positionHistory: freshGame.positionHistory,
-                pieceID: parsedMove.pieceID,
-                targetSquare: parsedMove.targetSquare,
-                promotion: parsedMove.promotion,
-            });
-
-            if (!moveResult) throw new Error('ENGINE_ILLEGAL_MOVE');
-
-            const movedAt = Date.now();
-            if (await gameClockService.expireIfDue(freshGame, movedAt)) {
-                return { game: freshGame, gameStatus: 'timeout' as const };
-            }
-
-            const { result, clock, commit } = await resolvePremove(freshGame, moveResult, movedAt);
-            const state = {
-                pieces: result.pieces,
-                currentTurn: result.currentTurn,
-                moves: result.moves,
-                lastMove: result.lastMove,
-                halfmoveClock: result.halfmoveClock,
-                fullmoveNumber: result.fullmoveNumber,
-                positionHistory: result.positionHistory,
-            };
-            let finalGameDoc: GameDocument;
-            if (result.gameStatus !== 'playing') {
-                // The final move and result commit together, even when the next side is human.
-                freshGame.set(state);
-                finalGameDoc = await gameFinalizerService.finishGame({
-                    game: freshGame,
-                    winner: result.gameStatus === 'checkmate'
-                        ? result.currentTurn === 'white' ? 'black' : 'white'
-                        : 'draw',
-                    finishedReason: result.gameStatus,
-                    botLeaseToken: token,
+                const parsedMove = applyEngineMove({
+                    move,
+                    pieces: freshPieces,
                 });
-            } else {
-                const savedGame = await GameModel.findOneAndUpdate(
-                    {
-                        _id: freshGame._id,
-                        __v: freshGame.__v,
-                        status: 'active',
-                        currentTurn: freshGame.currentTurn,
+
+                if (!parsedMove) throw new Error('ENGINE_UNPARSABLE_MOVE');
+
+                const moveResult = applyMoveToGameState({
+                    pieces: freshPieces,
+                    currentTurn: freshGame.currentTurn as any,
+                    moves: freshGame.moves as any,
+                    lastMove: freshGame.lastMove as any,
+                    halfmoveClock: freshGame.halfmoveClock,
+                    fullmoveNumber: freshGame.fullmoveNumber,
+                    positionHistory: freshGame.positionHistory,
+                    pieceID: parsedMove.pieceID,
+                    targetSquare: parsedMove.targetSquare,
+                    promotion: parsedMove.promotion,
+                });
+
+                if (!moveResult) throw new Error('ENGINE_ILLEGAL_MOVE');
+
+                const movedAt = Date.now();
+                if (await gameClockService.expireIfDue(freshGame, movedAt)) {
+                    return { game: freshGame, gameStatus: 'timeout' as const };
+                }
+
+                const { result, clock, commit } = resolvePremove(freshGame, moveResult, movedAt);
+                const state = {
+                    pieces: result.pieces,
+                    currentTurn: result.currentTurn,
+                    moves: result.moves,
+                    lastMove: result.lastMove,
+                    halfmoveClock: result.halfmoveClock,
+                    fullmoveNumber: result.fullmoveNumber,
+                    positionHistory: result.positionHistory,
+                };
+                let finalGameDoc: GameDocument;
+                if (result.gameStatus !== 'playing') {
+                    // The final move and result commit together, even when the next side is human.
+                    freshGame.set(state);
+                    finalGameDoc = await gameFinalizerService.finishGame({
+                        game: freshGame,
+                        winner: result.gameStatus === 'checkmate'
+                            ? result.currentTurn === 'white' ? 'black' : 'white'
+                            : 'draw',
+                        finishedReason: result.gameStatus,
                         botLeaseToken: token,
-                        botLeaseUntil: { $gt: new Date() },
-                    },
-                    {
-                        $set: {
-                            ...state,
-                            ...(clock && { clock }),
-                            botAttempts: 0,
-                            botRetryAt: new Date(movedAt + 500),
+                    });
+                } else {
+                    const savedGame = await GameModel.findOneAndUpdate(
+                        {
+                            _id: freshGame._id,
+                            __v: freshGame.__v,
+                            status: 'active',
+                            currentTurn: freshGame.currentTurn,
+                            botLeaseToken: token,
+                            botLeaseUntil: { $gt: new Date() },
                         },
-                        $unset: { botLeaseToken: '', botLeaseUntil: '' },
-                        $inc: { __v: 1 },
-                    },
-                    { returnDocument: 'after' },
-                );
-                if (!savedGame) return null;
-                ownsLease = false;
-                finalGameDoc = savedGame;
-            }
+                        {
+                            $set: {
+                                ...state,
+                                ...(clock && { clock }),
+                                botAttempts: 0,
+                                botRetryAt: new Date(movedAt + 500),
+                            },
+                            $unset: { botLeaseToken: '', botLeaseUntil: '' },
+                            $inc: { __v: 1 },
+                        },
+                        { returnDocument: 'after' },
+                    );
+                    if (!savedGame) return null;
+                    ownsLease = false;
+                    finalGameDoc = savedGame;
+                }
 
-            commit();
-            const updatedGame = {
-                ...serializeGame(finalGameDoc),
-                moveMeta: result.moveMeta,
-            };
+                commit(finalGameDoc.__v);
+                const updatedGame = {
+                    ...serializeGame(finalGameDoc),
+                    moveMeta: result.moveMeta,
+                };
 
-            getIO().to(gameId).emit('game:update', updatedGame);
+                getIO().to(gameId).emit('game:update', updatedGame);
 
-            if (attempts > 0) this.log('bot_move_recovered', gameId, engineName, attempts);
+                if (attempts > 0) this.log('bot_move_recovered', gameId, engineName, attempts);
 
-            return {
-                game: updatedGame,
-                gameStatus: result.gameStatus,
-            };
+                return {
+                    game: updatedGame,
+                    gameStatus: result.gameStatus,
+                };
+            });
         } catch (error) {
             if (ownsLease) {
                 const attempt = attempts + 1;

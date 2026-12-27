@@ -792,9 +792,127 @@ function premoveFixture(
     t.after(() => cancelPremoves(ids.black));
     return {
         game,
-        queue: (moves: unknown[]) => setPremoves(ids.black, 'session', ids.game, game.__v, moves),
+        queue: async (moves: unknown[]) => await setPremoves(ids.black, 'session', ids.game, game.__v, moves) === 'queued',
     };
 }
+
+for (const opponentType of ['user', 'bot'] as const) {
+    test(`a late premove crosses a ${opponentType} save and keeps the remaining queue`, async t => {
+        let now = Date.now();
+        t.mock.method(Date, 'now', () => now);
+        const { game, save, findAndUpdate, findUser } = fixture(t, {
+            white: { playerType: opponentType, playerId: ids.white, engine: opponentType === 'bot' ? 'stockfish' : null },
+            clock: { whiteMs: 30000, blackMs: 10000, deadlineAt: new Date(now + 30000) },
+        });
+        findUser.mock.mockImplementation(async () => ({ premoveMode: 'unlimited' }));
+        t.after(() => cancelPremoves(ids.black));
+        let entered!: () => void;
+        let release!: () => void;
+        const saving = new Promise<void>(resolve => { entered = resolve; });
+        const resumeSave = new Promise<void>(resolve => { release = resolve; });
+        save.mock.mockImplementation(async () => {
+            if (game.__v === 0) {
+                entered();
+                await resumeSave;
+            }
+            game.__v++;
+            return game;
+        });
+        findAndUpdate.mock.mockImplementation((_filter, update) => {
+            if (!update.$inc) return { select: () => ({ lean: async () => game.toObject() }) };
+            return (async () => {
+                if (game.__v === 0) {
+                    entered();
+                    await resumeSave;
+                }
+                game.set(update.$set);
+                game.__v++;
+                return game;
+            })();
+        });
+        const engine = t.mock.method(StockfishEngine.prototype, 'getBestMove', async () => 'e2e4');
+        const opponentMove = () => opponentType === 'user'
+            ? gameService.makeMove(ids.white, ids.game, 'wp5', 'e4')
+            : botService.makeBotMove(ids.game);
+        const first = opponentMove();
+        await saving;
+        now += 250;
+        const late = gameService.queuePremoves(ids.black, 'session', ids.game, 0, [
+            { pieceID: 'bp5', from: 'e7', targetSquare: 'e5' },
+            { pieceID: 'bn1', from: 'b8', targetSquare: 'c6' },
+        ], () => true);
+        release();
+        assert.equal((await first)?.game.currentTurn, 'black');
+        assert.equal(await late, 'played');
+        assert.equal(game.moves[0].blackMove, 'e5');
+        assert.equal(game.clock?.blackMs, 9750);
+
+        engine.mock.mockImplementation(async () => 'g1f3');
+        if (opponentType === 'user') await gameService.makeMove(ids.white, ids.game, 'wn2', 'f3');
+        else await botService.makeBotMove(ids.game);
+        assert.equal(game.moves[1].blackMove, 'Nc6');
+        assert.equal(game.clock?.blackMs, 9650);
+    });
+}
+
+test('replacing a premove during its authorization keeps the latest plan before the opponent move', async t => {
+    const { game, save, findUser } = fixture(t);
+    t.after(() => cancelPremoves(ids.black));
+    save.mock.mockImplementation(async () => { game.__v++; return game; });
+    let entered!: () => void;
+    let release!: () => void;
+    const authorizing = new Promise<void>(resolve => { entered = resolve; });
+    const resumeRead = new Promise<void>(resolve => { release = resolve; });
+    findUser.mock.mockImplementationOnce(async () => {
+        entered();
+        await resumeRead;
+        return { premoveMode: 'single' };
+    });
+    findUser.mock.mockImplementation(async () => ({ premoveMode: 'single' }));
+    const first = setPremoves(ids.black, 'session', ids.game, 0, [{ pieceID: 'bp5', from: 'e7', targetSquare: 'e5' }]);
+    await authorizing;
+    const replace = setPremoves(ids.black, 'session', ids.game, 0, [{ pieceID: 'bn1', from: 'b8', targetSquare: 'c6' }]);
+    const opponent = gameService.makeMove(ids.white, ids.game, 'wp5', 'e4');
+    release();
+    assert.equal(await first, 'queued');
+    assert.equal(await replace, 'queued');
+    await opponent;
+    assert.equal(game.moves[0].blackMove, 'Nc6');
+    assert.equal(game.pieces.find(piece => piece.id === 'bp5')?.square, 'e7');
+});
+
+test('a late premove can execute its head when a piece in the tail was captured', async t => {
+    const { game, save, findUser } = fixture(t, { pieces: [
+        { id: 'wk1', piece: 'wk', square: 'h1' }, { id: 'bk1', piece: 'bk', square: 'h8' },
+        { id: 'wr1', piece: 'wr', square: 'a3' }, { id: 'bn1', piece: 'bn', square: 'a5' },
+        { id: 'bp5', piece: 'bp', square: 'e7' },
+    ] });
+    t.after(() => cancelPremoves(ids.black));
+    save.mock.mockImplementation(async () => { game.__v++; return game; });
+    findUser.mock.mockImplementation(async () => ({ premoveMode: 'unlimited' }));
+
+    await gameService.makeMove(ids.white, ids.game, 'wr1', 'a5');
+    const status = await gameService.queuePremoves(ids.black, 'session', ids.game, 0, [
+        { pieceID: 'bp5', from: 'e7', targetSquare: 'e5' },
+        { pieceID: 'bn1', from: 'a5', targetSquare: 'c6' },
+    ], () => true);
+    assert.equal(status, 'played');
+    assert.equal(game.moves[0].blackMove, 'e5');
+    await gameService.makeMove(ids.white, ids.game, 'wr1', 'a4');
+    assert.equal(game.moves[1].blackMove, undefined);
+    assert.equal(game.currentTurn, 'black');
+});
+
+test('a late premove only runs on the next position and ignores a socket that already left', async t => {
+    const { game, save, findUser } = fixture(t);
+    save.mock.mockImplementation(async () => { game.__v++; return game; });
+    findUser.mock.mockImplementation(async () => ({ premoveMode: 'single' }));
+    await gameService.makeMove(ids.white, ids.game, 'wp5', 'e4');
+    const move = [{ pieceID: 'bp5', from: 'e7', targetSquare: 'e5' }];
+    assert.equal(await gameService.queuePremoves(ids.black, 'session', ids.game, 0, move, () => false), 'rejected');
+    assert.equal(await gameService.queuePremoves(ids.black, 'session', ids.game, 1, move, () => true), 'rejected');
+    assert.equal(game.moves[0].blackMove, undefined);
+});
 
 test('a bot move and private reply are committed together with a 100 ms charge', async t => {
     const { game, queue } = premoveFixture(t, {
@@ -989,7 +1107,7 @@ test('extending the queue across a committed reply does not replay the head or l
     const second = { pieceID: 'bn1', from: 'b8', targetSquare: 'c6' };
     assert.ok(await queue([first]));
     await gameService.makeMove(ids.white, ids.game, 'wp5', 'e4');
-    assert.ok(await setPremoves(ids.black, 'session', ids.game, 0, [first, second]));
+    assert.equal(await setPremoves(ids.black, 'session', ids.game, 0, [first, second]), 'queued');
     await gameService.makeMove(ids.white, ids.game, 'wn2', 'f3');
     assert.equal(game.moves[1].blackMove, 'Nc6');
     assert.equal(game.clock?.blackMs, 9800);

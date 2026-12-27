@@ -4,10 +4,11 @@ import type { PromotionPiece, Side, Square } from '../chess/types/chess.types';
 import { GameModel, type GameDocument } from '../models/Game.model';
 import { UserModel } from '../models/User.model';
 import { DEFAULT_PREMOVE_MODE } from '../utils/gameplay';
+import { runGameAction } from './gameActions';
 
 const PREMOVE_MS = 100;
 type MoveResult = NonNullable<ReturnType<typeof applyMoveToGameState>>;
-type Premove = {
+export type Premove = {
     pieceID: string;
     from: Square;
     targetSquare: Square;
@@ -20,10 +21,14 @@ type Plan = {
     version: number;
     moves: Premove[];
 };
-type Queue = { plan: Plan; authorized: Promise<boolean> };
+type PremoveStatus = 'queued' | 'played' | 'cleared' | 'rejected';
+type QueueOptions = {
+    isCurrent?: () => boolean;
+    playLate?: (move: Premove, version: number) => Promise<{ version: number; waiting: boolean } | null>;
+};
 
 // Only the owning socket can cancel a plan. Never attach it to a public game document.
-const queues = new Map<string, Queue>();
+const queues = new Map<string, Plan>();
 
 function recordClock(move: MoveResult, side: Side, remainingMs: number | undefined): MoveResult {
     if (remainingMs === undefined) return move;
@@ -47,65 +52,92 @@ function isPremove(value: unknown): value is Premove {
         (move.requiresOccupiedTarget === undefined || typeof move.requiresOccupiedTarget === 'boolean');
 }
 
-function advancePlan(plan: Plan) {
-    plan.moves = plan.moves.slice(1);
-    plan.version++;
+function matchesPlayedMove(game: GameDocument, move: Premove) {
+    return game.lastMove?.from === move.from && game.lastMove.to === move.targetSquare &&
+        game.pieces.some(piece => piece.id === move.pieceID && piece.square === move.targetSquare &&
+            (!move.promotion || piece.piece?.[1] === move.promotion));
 }
 
-async function authorize(userId: string, plan: Plan) {
-    const { gameId, version, moves } = plan;
-    const [game, user] = await Promise.all([
-        GameModel.findById(gameId, 'white black currentTurn status pieces lastMove __v'),
-        UserModel.findById(userId, 'premoveMode'),
-    ]);
-    if (!game || !user || game.status !== 'active') return false;
-    const side = game.currentTurn === 'white' ? 'black' : 'white';
-    if (game[side].playerType !== 'user' || String(game[side].playerId) !== userId) return false;
-    const mode = user.premoveMode ?? DEFAULT_PREMOVE_MODE;
-    if (mode === 'off' || (mode === 'single' && moves.length !== 1)) return false;
-    const own = new Set(game.pieces.filter(p => p.piece?.[0] === side[0]).map(p => p.id));
-    if (!moves.every(move => own.has(move.pieceID))) return false;
-    if (game.__v !== version) {
-        // An extension can cross the committed reply on the wire. Only accept its
-        // tail if the exact first move has just been played by the waiting user.
-        const first = moves[0];
-        if (game.__v !== version + 1 || moves.length < 2 ||
-            game.lastMove?.from !== first.from || game.lastMove.to !== first.targetSquare ||
-            !game.pieces.some(p => p.id === first.pieceID && p.square === first.targetSquare &&
-                (!first.promotion || p.piece?.[1] === first.promotion))) return false;
-        if (plan.version === version) advancePlan(plan);
-        return true;
-    }
-    return game.pieces.some(p => p.id === moves[0].pieceID && p.square === moves[0].from);
+export function canPlayPremove(pieces: GameDocument['pieces'] | MoveResult['pieces'], move: Premove) {
+    return pieces.some(piece => piece.id === move.pieceID && piece.square === move.from) &&
+        (!move.requiresOccupiedTarget || pieces.some(piece => piece.square === move.targetSquare));
 }
 
 export function cancelPremoves(userId: string, socketId?: string, gameId?: string) {
-    const plan = queues.get(userId)?.plan;
+    const plan = queues.get(userId);
     if (plan && (!socketId || plan.socketId === socketId) && (!gameId || plan.gameId === gameId)) {
         queues.delete(userId);
     }
 }
 
-export async function setPremoves(userId: string, socketId: string, gameId: string, version: unknown, moves: unknown) {
-    if (!Array.isArray(moves)) return false;
-    if (!moves.length) {
-        cancelPremoves(userId, socketId, gameId);
-        return true;
+export function setPremoves(
+    userId: string, socketId: string, gameId: string, version: unknown, moves: unknown, options: QueueOptions = {},
+): Promise<PremoveStatus> {
+    if (options.isCurrent?.() === false || !Array.isArray(moves) || (moves.length > 0 &&
+        (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 0 || !moves.every(isPremove)))) {
+        return Promise.resolve('rejected');
     }
-    if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 0 || !moves.every(isPremove)) return false;
-    // Register before awaiting Mongo so a quick replacement or cancellation always wins.
-    const plan = { gameId, socketId, version, moves };
-    const queue = { plan, authorized: authorize(userId, plan).catch(() => false) };
-    queues.set(userId, queue);
-    const allowed = await queue.authorized;
-    if (queues.get(userId) !== queue) return false;
-    if (!allowed) queues.delete(userId);
-    return allowed;
+
+    return runGameAction(gameId, async () => {
+        if (options.isCurrent?.() === false) return 'rejected';
+        if (!moves.length) {
+            cancelPremoves(userId, socketId, gameId);
+            return 'cleared';
+        }
+
+        const [game, user] = await Promise.all([
+            GameModel.findById(gameId, 'white black currentTurn status pieces lastMove __v'),
+            UserModel.findById(userId, 'premoveMode'),
+        ]);
+        if (!game || !user || game.status !== 'active' || options.isCurrent?.() === false) return 'rejected';
+
+        const side = (['white', 'black'] as const).find(side =>
+            game[side].playerType === 'user' && String(game[side].playerId) === userId);
+        if (!side) return 'rejected';
+        const mode = user.premoveMode ?? DEFAULT_PREMOVE_MODE;
+        if (mode === 'off' || (mode === 'single' && moves.length !== 1)) return 'rejected';
+
+        const [head, ...tail] = moves as Premove[];
+        const piecesById = new Map(game.pieces.map(piece => [piece.id, piece]));
+        if (moves.some(move => {
+            const piece = piecesById.get(move.pieceID);
+            // Once the board advances, a captured piece in the tail can't invalidate the head.
+            return piece ? piece.piece?.[0] !== side[0] : game.__v === version;
+        })) return 'rejected';
+
+        const nextVersion = Number(version) + 1;
+        if (game.currentTurn === side) {
+            if (game.__v !== nextVersion || !options.playLate || !canPlayPremove(game.pieces, head)) return 'rejected';
+
+            // The opponent committed first. Play from that exact position on the running clock.
+            const played = await options.playLate(head, game.__v);
+            if (!played) return 'rejected';
+            if (played.waiting && tail.length && options.isCurrent?.() !== false) {
+                queues.set(userId, { gameId, socketId, version: played.version, moves: tail });
+            } else {
+                cancelPremoves(userId, undefined, gameId);
+            }
+            return 'played';
+        }
+
+        if (game.__v === version && game.pieces.some(piece => piece.id === head.pieceID && piece.square === head.from)) {
+            queues.set(userId, { gameId, socketId, version: game.__v, moves });
+            return 'queued';
+        }
+
+        // A queue extension may arrive just after the first queued move committed.
+        if (game.__v === nextVersion && matchesPlayedMove(game, head)) {
+            if (tail.length) queues.set(userId, { gameId, socketId, version: game.__v, moves: tail });
+            else cancelPremoves(userId, socketId, gameId);
+            return tail.length ? 'queued' : 'played';
+        }
+        return 'rejected';
+    });
 }
 
 // Both plies are persisted by the caller in one version-checked write. Consume the
 // queue only after that write succeeds, including when a bot has to retry a move.
-export async function resolvePremove(game: GameDocument, move: MoveResult, movedAt: number) {
+export function resolvePremove(game: GameDocument, move: MoveResult, movedAt: number) {
     const clock = game.clock && advanceClock(game.clock, game.currentTurn, movedAt);
     move = recordClock(move, game.currentTurn, clock?.[game.currentTurn === 'white' ? 'whiteMs' : 'blackMs']);
     const unchanged = { result: move, clock, commit: () => {} };
@@ -114,16 +146,12 @@ export async function resolvePremove(game: GameDocument, move: MoveResult, moved
     if (move.gameStatus !== 'playing' || player.playerType !== 'user') return unchanged;
 
     const userId = String(player.playerId);
-    const queue = queues.get(userId);
-    if (!queue || queue.plan.gameId !== String(game._id) || !await queue.authorized ||
-        queues.get(userId) !== queue || queue.plan.version !== game.__v) return unchanged;
+    const plan = queues.get(userId);
+    if (!plan || plan.gameId !== String(game._id) || plan.version !== game.__v) return unchanged;
 
-    const { gameId, version, moves } = queue.plan;
-    const head = moves[0];
+    const [head, ...tail] = plan.moves;
     const timeKey = side === 'white' ? 'whiteMs' : 'blackMs';
-    const canPlay = (!clock || clock[timeKey] > PREMOVE_MS) &&
-        move.pieces.some(p => p.id === head.pieceID && p.square === head.from) &&
-        (!head.requiresOccupiedTarget || move.pieces.some(p => p.square === head.targetSquare));
+    const canPlay = (!clock || clock[timeKey] > PREMOVE_MS) && canPlayPremove(move.pieces, head);
     const reply = canPlay ? applyMoveToGameState({
         ...move, pieceID: head.pieceID, targetSquare: head.targetSquare, promotion: head.promotion,
     }) : null;
@@ -136,18 +164,13 @@ export async function resolvePremove(game: GameDocument, move: MoveResult, moved
     return {
         result: reply ? recordClock(reply, side, clock?.[timeKey]) : move,
         clock,
-        commit() {
-            const latest = queues.get(userId)?.plan;
-            if (!latest || latest.gameId !== gameId || latest.version !== version) return;
-            const first = latest.moves[0];
-            if (!reply || reply.gameStatus !== 'playing' || latest.moves.length === 1 ||
-                first.pieceID !== head.pieceID || first.from !== head.from ||
-                first.targetSquare !== head.targetSquare || first.promotion !== head.promotion ||
-                Boolean(first.requiresOccupiedTarget) !== Boolean(head.requiresOccupiedTarget)) {
+        commit(committedVersion: number) {
+            if (queues.get(userId) !== plan) return;
+            if (reply?.gameStatus === 'playing' && tail.length) {
+                queues.set(userId, { ...plan, version: committedVersion, moves: tail });
+            } else {
                 queues.delete(userId);
-                return;
             }
-            advancePlan(latest);
         },
     };
 }
